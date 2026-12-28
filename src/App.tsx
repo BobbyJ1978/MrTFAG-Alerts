@@ -25,6 +25,7 @@ import {
   sendRubikaNative,
   sendTelegramNative,
   startNativeMonitorService,
+  stopNativeAlarmSound,
   stopNativeMonitorService,
   subscribeNativeBackgroundTicks,
 } from './lib/nativeBridge.ts';
@@ -70,6 +71,7 @@ export default function App() {
   const [checking, setChecking] = useState(false);
   const [lastGlobalCheck, setLastGlobalCheck] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastBanner | null>(null);
+  const [activeAlertModal, setActiveAlertModal] = useState<AlertEvent | null>(null);
   const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
   const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
@@ -347,6 +349,7 @@ export default function App() {
           `هشدار ${first.displaySymbol} (${first.exchangeName})`,
           first.message
         );
+        setActiveAlertModal(first);
 
         if (isCapacitorNative()) {
           for (const ev of newEvents) {
@@ -743,6 +746,65 @@ export default function App() {
         theme={settings.theme}
         onSave={handleSaveAlarm}
       />
+
+      {/* In-App Triggered Alarm Window */}
+      {activeAlertModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          role="dialog"
+          aria-modal="true"
+          aria-label="پنجره هشدار قیمت"
+        >
+          <div className="w-full max-w-md rounded-2xl border border-blue-500/40 bg-white dark:bg-[#131823] p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-blue-600/15 text-blue-600 dark:text-blue-400">
+                <BellRing className="h-6 w-6 animate-bounce" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium text-blue-600 dark:text-blue-400">
+                  آلارم قیمت فعال شد · {activeAlertModal.exchangeName}
+                </div>
+                <h2 className="mt-0.5 text-lg font-bold text-slate-900 dark:text-slate-50" dir="ltr">
+                  {activeAlertModal.displaySymbol}
+                </h2>
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] p-3.5 text-sm leading-relaxed text-slate-800 dark:text-slate-100">
+              <div>{activeAlertModal.message}</div>
+              {activeAlertModal.note && (
+                <div className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  یادداشت: {activeAlertModal.note}
+                </div>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  stopNativeAlarmSound().catch(() => undefined);
+                  setActiveAlertModal(null);
+                }}
+                className="flex-1 min-h-[44px] rounded-xl bg-blue-600 px-4 text-sm font-semibold text-white hover:bg-blue-500 cursor-pointer"
+              >
+                متوجه شدم (قطع زنگ)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopNativeAlarmSound().catch(() => undefined);
+                  handleSnoozeAlarm(activeAlertModal.alarmId, 5);
+                  setActiveAlertModal(null);
+                }}
+                className="min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                سکوت ۵ دقیقه
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

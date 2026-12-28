@@ -28,6 +28,16 @@ export interface NativeBackupExportResult {
   error?: string;
 }
 
+export interface NativeTestAlarmResult {
+  ok: boolean;
+  posted?: boolean;
+  postError?: string;
+  notificationGranted?: boolean;
+  channelImportance?: number;
+  musicVol?: number;
+  alarmVol?: number;
+}
+
 interface MrTFAGNativePlugin {
   startMonitorService(options: { intervalSec: number; activeCount: number }): Promise<{ running: boolean }>;
   stopMonitorService(): Promise<{ running: boolean }>;
@@ -38,14 +48,16 @@ interface MrTFAGNativePlugin {
     soundId?: string;
     vibrate?: boolean;
     playAlarmSound?: boolean;
-  }): Promise<{ ok: boolean }>;
-  testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<{ ok: boolean; notificationGranted?: boolean }>;
+  }): Promise<{ ok: boolean; posted?: boolean; notificationGranted?: boolean; postError?: string }>;
+  testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<NativeTestAlarmResult>;
   previewSound(options: { soundId?: string }): Promise<{ ok: boolean }>;
+  stopAlarmSound(): Promise<{ ok: boolean }>;
   exportBackupJson(options: { filename: string; json: string }): Promise<NativeBackupExportResult>;
   getNativeStatus(): Promise<NativeAndroidStatus>;
   getAppVersion(): Promise<NativeAppVersion>;
   downloadAndInstallUpdate(options: { apkUrl: string }): Promise<NativeUpdateInstallResult>;
-  requestNotificationPermission(): Promise<{ granted: boolean }>;
+  requestNotificationPermission(): Promise<{ granted: boolean; needsSettings?: boolean }>;
+  openNotificationSettings(): Promise<{ opened: boolean }>;
   requestBatteryOptimizationExemption(): Promise<{ opened: boolean }>;
   addListener(
     eventName: 'backgroundTick',
@@ -331,13 +343,12 @@ export async function fireNativeAlarmNotification(payload: {
 export async function testNativeAlarmSound(
   soundId: AlertSoundId,
   vibrate: boolean
-): Promise<boolean> {
-  if (!isCapacitorNative()) return false;
+): Promise<NativeTestAlarmResult> {
+  if (!isCapacitorNative()) return { ok: false };
   try {
-    const res = await MrTFAGNative.testAlarmSound({ soundId, vibrate });
-    return Boolean(res?.ok);
+    return await MrTFAGNative.testAlarmSound({ soundId, vibrate });
   } catch {
-    return false;
+    return { ok: false };
   }
 }
 
@@ -348,6 +359,14 @@ export async function previewNativeAlarmSound(soundId: AlertSoundId): Promise<bo
     return Boolean(res?.ok);
   } catch {
     return false;
+  }
+}
+
+export async function stopNativeAlarmSound(): Promise<void> {
+  if (!isCapacitorNative()) return;
+  try {
+    await MrTFAGNative.stopAlarmSound();
+  } catch {
   }
 }
 
@@ -365,6 +384,16 @@ export async function requestNativeNotificationPermission(): Promise<boolean> {
   try {
     const res = await MrTFAGNative.requestNotificationPermission();
     return Boolean(res?.granted);
+  } catch {
+    return false;
+  }
+}
+
+export async function openNativeNotificationSettings(): Promise<boolean> {
+  if (!isCapacitorNative()) return false;
+  try {
+    const res = await MrTFAGNative.openNotificationSettings();
+    return Boolean(res?.opened);
   } catch {
     return false;
   }

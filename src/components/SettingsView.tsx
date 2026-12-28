@@ -42,6 +42,7 @@ import {
   exportNativeBackupJson,
   getNativeAndroidStatus,
   isCapacitorNative,
+  openNativeNotificationSettings,
   requestBatteryOptimizationExemption,
   requestNativeNotificationPermission,
   testNativeAlarmSound,
@@ -260,8 +261,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         await requestNativeNotificationPermission();
         refreshNativeStatus();
       }
-      await testNativeAlarmSound(settings.soundId, settings.vibrationEnabled);
-      showTempMsg('تست صدای آلارم، لرزش و اعلان در نوار بالای گوشی اجرا شد.');
+      const res = await testNativeAlarmSound(settings.soundId, settings.vibrationEnabled);
+      refreshNativeStatus();
+
+      if (res.notificationGranted === false) {
+        showTempMsg('مجوز اعلان برنامه در گوشی خاموش است — صفحه تنظیمات اعلان باز می‌شود تا آن را روشن کنید.');
+        await openNativeNotificationSettings();
+        return;
+      }
+      if (typeof res.channelImportance === 'number' && res.channelImportance === 0) {
+        showTempMsg('کانال اعلان برنامه در گوشی مسدود شده است — در صفحه بازشده آن را فعال کنید.');
+        await openNativeNotificationSettings();
+        return;
+      }
+      if (res.posted === false) {
+        showTempMsg(res.postError || 'ارسال اعلان در نوار بالای گوشی انجام نشد.');
+        return;
+      }
+      if (res.musicVol === 0 && res.alarmVol === 0) {
+        showTempMsg('اعلان نوار بالا ارسال شد، ولی صدای مدیا و آلارم گوشی روی صفر است — لطفاً صدای گوشی را زیاد کنید.');
+        return;
+      }
+      showTempMsg('تست صدای زنگ، لرزش و پنجره اعلان در نوار بالای گوشی اجرا شد.');
       return;
     }
     if (settings.soundEnabled) playAlertSound(settings.soundId);
@@ -282,7 +303,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       onChangeSettings({ notificationsEnabled: true });
       showTempMsg('مجوز اعلان اندروید فعال شد.');
     } else {
-      showTempMsg('مجوز اعلان تایید نشد. لطفاً از تنظیمات گوشی اعلان برنامه را روشن کنید.');
+      showTempMsg('در صفحه تنظیمات بازشده، گزینه Show notifications را روشن کنید.');
+      await openNativeNotificationSettings();
     }
   };
 

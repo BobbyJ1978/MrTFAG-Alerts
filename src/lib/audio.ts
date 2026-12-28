@@ -53,10 +53,17 @@ function playTone(
 
 export function playAlertSound(soundId: AlertSoundId = 'chime'): void {
   if (isCapacitorNative()) {
-    previewNativeAlarmSound(soundId).catch(() => undefined);
+    previewNativeAlarmSound(soundId)
+      .then((ok) => {
+        if (!ok) playWebAudioTone(soundId);
+      })
+      .catch(() => playWebAudioTone(soundId));
     return;
   }
+  playWebAudioTone(soundId);
+}
 
+function playWebAudioTone(soundId: AlertSoundId = 'chime'): void {
   const ctx = getAudioContext();
   if (!ctx) return;
 
