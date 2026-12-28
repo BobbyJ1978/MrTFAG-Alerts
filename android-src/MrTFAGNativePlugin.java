@@ -5,9 +5,12 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.media.AudioAttributes;
@@ -30,11 +33,14 @@ import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -308,14 +314,14 @@ public class MrTFAGNativePlugin extends Plugin {
             File outFile = null;
             HttpURLConnection conn = null;
             try {
-                File updatesDir = new File(ctx.getCacheDir(), "updates");
+                File updatesDir = new File(ctx.getFilesDir(), "updates");
                 if (!updatesDir.exists()) {
                     updatesDir.mkdirs();
                 }
                 outFile = new File(updatesDir, "MrTFAG-Alerts-update.apk");
                 String canonicalDir = updatesDir.getCanonicalPath() + File.separator;
                 if (!outFile.getCanonicalPath().startsWith(canonicalDir)) {
-                    throw new SecurityException("Invalid cache output path");
+                    throw new SecurityException("Invalid output path");
                 }
                 if (outFile.exists()) {
                     outFile.delete();
@@ -330,8 +336,10 @@ public class MrTFAGNativePlugin extends Plugin {
                     conn = (HttpURLConnection) url.openConnection();
                     conn.setInstanceFollowRedirects(false);
                     conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(45000);
+                    conn.setReadTimeout(60000);
                     conn.setRequestProperty("User-Agent", "MrTFAG-Alerts-Updater");
+                    conn.setRequestProperty("Accept", "application/vnd.android.package-archive, application/octet-stream");
+                    conn.setRequestProperty("Accept-Encoding", "identity");
                     int code = conn.getResponseCode();
                     if (code == HttpURLConnection.HTTP_MOVED_PERM
                             || code == HttpURLConnection.HTTP_MOVED_TEMP
@@ -386,33 +394,24 @@ public class MrTFAGNativePlugin extends Plugin {
                     out.flush();
                 }
 
+                if (contentLen > 0 && totalBytes != contentLen) {
+                    throw new IllegalStateException("دانلود فایل کامل نشد (" + totalBytes + " از " + contentLen + " بایت). دوباره تلاش کنید.");
+                }
+
                 if (totalBytes < 100000L || headerLen < 2 || header[0] != 'P' || header[1] != 'K') {
                     throw new IllegalStateException("فایل دریافتی یک APK معتبر نیست.");
                 }
 
-                final File readyApk = outFile;
-                mainHandler.post(() -> {
-                    try {
-                        Uri apkUri = FileProvider.getUriForFile(
-                            ctx,
-                            ctx.getPackageName() + ".updateprovider",
-                            readyApk
-                        );
-                        Intent installIntent = new Intent(Intent.ACTION_VIEW);
-                        installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
-                        installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                        ctx.startActivity(installIntent);
+                PackageInfo archiveInfo = ctx.getPackageManager().getPackageArchiveInfo(outFile.getAbsolutePath(), 0);
+                if (archiveInfo == null) {
+                    throw new IllegalStateException("فایل دانلودشده سالم نیست یا ناقص است. لطفاً دوباره امتحان کنید.");
+                }
+                if (archiveInfo.packageName != null && !ctx.getPackageName().equals(archiveInfo.packageName)) {
+                    throw new IllegalStateException("شناسه بسته دانلودشده با این برنامه مطابقت ندارد.");
+                }
 
-                        JSObject ret = new JSObject();
-                        ret.put("ok", true);
-                        call.resolve(ret);
-                    } catch (Exception e) {
-                        JSObject ret = new JSObject();
-                        ret.put("ok", false);
-                        ret.put("error", "خطا در اجرای نصب‌کننده اندروید: " + e.getMessage());
-                        call.resolve(ret);
-                    }
-                });
+                final File readyApk = outFile;
+                installApkWithPackageInstaller(ctx, readyApk, call);
             } catch (Exception e) {
                 if (outFile != null && outFile.exists()) {
                     outFile.delete();
@@ -429,6 +428,163 @@ public class MrTFAGNativePlugin extends Plugin {
                 }
             }
         }).start();
+    }
+
+    private void installApkWithPackageInstaller(Context ctx, File apkFile, PluginCall call) {
+        Context appCtx = ctx.getApplicationContext();
+        PackageInstaller.Session session = null;
+        try {
+            PackageInstaller packageInstaller = appCtx.getPackageManager().getPackageInstaller();
+            PackageInstaller.SessionParams params =
+                new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+            params.setAppPackageName(appCtx.getPackageName());
+            params.setSize(apkFile.length());
+
+            int sessionId = packageInstaller.createSession(params);
+            session = packageInstaller.openSession(sessionId);
+
+            try (InputStream in = new FileInputStream(apkFile);
+                 OutputStream out = session.openWrite("MrTFAG-Alerts.apk", 0, apkFile.length())) {
+                byte[] buf = new byte[16384];
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    out.write(buf, 0, read);
+                }
+                session.fsync(out);
+            }
+
+            final String action = appCtx.getPackageName() + ".ACTION_INSTALL_COMMIT_" + sessionId;
+            final AtomicBoolean settled = new AtomicBoolean(false);
+
+            BroadcastReceiver receiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                    String statusMsg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+
+                    if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                        Intent confirmIntent;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            confirmIntent = intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class);
+                        } else {
+                            @SuppressWarnings("deprecation")
+                            Intent legacyIntent = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                            confirmIntent = legacyIntent;
+                        }
+                        if (confirmIntent != null) {
+                            confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            try {
+                                if (getActivity() != null) {
+                                    getActivity().startActivity(confirmIntent);
+                                } else {
+                                    appCtx.startActivity(confirmIntent);
+                                }
+                                try {
+                                    appCtx.unregisterReceiver(this);
+                                } catch (Exception ignored) {
+                                }
+                                if (settled.compareAndSet(false, true)) {
+                                    JSObject ret = new JSObject();
+                                    ret.put("ok", true);
+                                    call.resolve(ret);
+                                }
+                                return;
+                            } catch (Exception ignored) {
+                            }
+                        }
+                    }
+
+                    try {
+                        appCtx.unregisterReceiver(this);
+                    } catch (Exception ignored) {
+                    }
+
+                    if (!settled.compareAndSet(false, true)) {
+                        return;
+                    }
+
+                    if (status == PackageInstaller.STATUS_SUCCESS) {
+                        JSObject ret = new JSObject();
+                        ret.put("ok", true);
+                        call.resolve(ret);
+                    } else {
+                        String err = "نصب نسخه جدید انجام نشد.";
+                        if (status == PackageInstaller.STATUS_FAILURE_CONFLICT) {
+                            err = "امضای نسخه فعلی روی گوشی با این نسخه تفاوت دارد؛ لطفاً این بار نسخه قدیمی را پاک کرده و فایل جدید را از گیت‌هاب نصب کنید.";
+                        } else if (status == PackageInstaller.STATUS_FAILURE_INCOMPATIBLE) {
+                            err = "شماره نسخه جدید باید بالاتر از نسخه فعلی باشد.";
+                        } else if (statusMsg != null && !statusMsg.isEmpty()) {
+                            err = "خطای نصب‌کننده اندروید: " + statusMsg;
+                        }
+                        JSObject ret = new JSObject();
+                        ret.put("ok", false);
+                        ret.put("error", err);
+                        call.resolve(ret);
+                    }
+                }
+            };
+
+            IntentFilter filter = new IntentFilter(action);
+            if (Build.VERSION.SDK_INT >= 33) {
+                appCtx.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                appCtx.registerReceiver(receiver, filter);
+            }
+
+            Intent callbackIntent = new Intent(action);
+            callbackIntent.setPackage(appCtx.getPackageName());
+            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                piFlags |= PendingIntent.FLAG_MUTABLE;
+            }
+            PendingIntent pendingIntent = PendingIntent.getBroadcast(appCtx, sessionId, callbackIntent, piFlags);
+            session.commit(pendingIntent.getIntentSender());
+            session.close();
+            session = null;
+
+            mainHandler.postDelayed(() -> {
+                if (settled.compareAndSet(false, true)) {
+                    try {
+                        appCtx.unregisterReceiver(receiver);
+                    } catch (Exception ignored) {
+                    }
+                    JSObject ret = new JSObject();
+                    ret.put("ok", true);
+                    call.resolve(ret);
+                }
+            }, 15000);
+        } catch (Exception sessionErr) {
+            if (session != null) {
+                try {
+                    session.abandon();
+                } catch (Exception ignored) {
+                }
+            }
+            mainHandler.post(() -> launchFileProviderInstallerFallback(ctx, apkFile, call));
+        }
+    }
+
+    private void launchFileProviderInstallerFallback(Context ctx, File readyApk, PluginCall call) {
+        try {
+            Uri apkUri = FileProvider.getUriForFile(
+                ctx,
+                ctx.getPackageName() + ".updateprovider",
+                readyApk
+            );
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(installIntent);
+
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "خطا در اجرای نصب‌کننده اندروید: " + e.getMessage());
+            call.resolve(ret);
+        }
     }
 
     private boolean hasNotificationPermission() {
