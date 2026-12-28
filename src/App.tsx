@@ -1,0 +1,571 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { BellRing, WifiOff, X } from 'lucide-react';
+import { AlarmModal, type AlarmDraft } from './components/AlarmModal.tsx';
+import { AlarmsView } from './components/AlarmsView.tsx';
+import { BottomNav } from './components/BottomNav.tsx';
+import { ChartView } from './components/ChartView.tsx';
+import { ExchangesView } from './components/ExchangesView.tsx';
+import { Header, type NavTab } from './components/Header.tsx';
+import { SettingsView } from './components/SettingsView.tsx';
+import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
+import { checkAlarmsBatch, pullServerEvents, syncServerMonitor } from './lib/api.ts';
+import { playAlertSound, triggerVibration, unlockAudio } from './lib/audio.ts';
+import { formatPrice } from './lib/format.ts';
+import { showSystemNotification } from './lib/notifications.ts';
+import {
+  loadAlarms,
+  loadExchanges,
+  loadHistory,
+  loadSettings,
+  saveAlarms,
+  saveExchanges,
+  saveHistory,
+  saveSettings,
+} from './lib/storage.ts';
+import type { Alarm, AlertEvent, AppSettings, ExchangeConfig } from './types.ts';
+
+interface ToastBanner {
+  id: string;
+  title: string;
+  message: string;
+}
+
+export default function App() {
+  const isOnline = useOnlineStatus();
+
+  const [activeTab, setActiveTab] = useState<NavTab>('alarms');
+  const [alarms, setAlarms] = useState<Alarm[]>(() => loadAlarms());
+  const [exchanges, setExchanges] = useState<ExchangeConfig[]>(() => loadExchanges());
+  const [history, setHistory] = useState<AlertEvent[]>(() => loadHistory());
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+
+  const [modalOpen, setModalOpen] = useState(false);
+  const [editingAlarm, setEditingAlarm] = useState<Alarm | null>(null);
+  const [alarmDraft, setAlarmDraft] = useState<AlarmDraft | null>(null);
+
+  const [chartTarget, setChartTarget] = useState<{
+    exchangeId: string;
+    symbol: string;
+    displaySymbol: string;
+    quoteAsset: string;
+  } | null>(null);
+
+  const [checking, setChecking] = useState(false);
+  const [lastGlobalCheck, setLastGlobalCheck] = useState<number | null>(null);
+  const [toast, setToast] = useState<ToastBanner | null>(null);
+
+  // Refs to avoid stale closures inside background worker loop
+  const alarmsRef = useRef(alarms);
+  const exchangesRef = useRef(exchanges);
+  const settingsRef = useRef(settings);
+  const checkingRef = useRef(false);
+
+  alarmsRef.current = alarms;
+  exchangesRef.current = exchanges;
+  settingsRef.current = settings;
+
+  // Persist changes
+  useEffect(() => saveAlarms(alarms), [alarms]);
+  useEffect(() => saveExchanges(exchanges), [exchanges]);
+  useEffect(() => saveHistory(history), [history]);
+  useEffect(() => saveSettings(settings), [settings]);
+
+  // Sync alarms & alert channels to 24/7 server monitor
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      syncServerMonitor({
+        enabled: settings.serverMonitorEnabled,
+        termuxEnabled: settings.termuxNativeEnabled,
+        exchanges,
+        alarms,
+        telegram: settings.telegram,
+        bale: settings.bale,
+        rubika: settings.rubika,
+      }).catch(() => undefined);
+    }, 600);
+    return () => clearTimeout(timer);
+  }, [
+    alarms,
+    exchanges,
+    settings.serverMonitorEnabled,
+    settings.termuxNativeEnabled,
+    settings.telegram,
+    settings.bale,
+    settings.rubika,
+  ]);
+
+  // Pull any events triggered by server monitor while tab was closed/backgrounded
+  const reconcileServerEvents = useCallback(async () => {
+    try {
+      const res = await pullServerEvents();
+      if (res.ok && res.events && res.events.length > 0) {
+        const events = res.events;
+        setHistory((prev) => {
+          const existingIds = new Set(prev.map((e) => e.id));
+          const fresh = events.filter((e) => !existingIds.has(e.id));
+          return fresh.length > 0 ? [...fresh, ...prev].slice(0, 100) : prev;
+        });
+        setAlarms((prev) => {
+          const latestByAlarm = new Map<string, AlertEvent>();
+          for (const ev of events) {
+            const existing = latestByAlarm.get(ev.alarmId);
+            if (!existing || ev.timestamp > existing.timestamp) {
+              latestByAlarm.set(ev.alarmId, ev);
+            }
+          }
+          let changed = false;
+          const next = prev.map((alarm) => {
+            const ev = latestByAlarm.get(alarm.id);
+            if (!ev) return alarm;
+            if (alarm.triggeredAt && alarm.triggeredAt >= ev.timestamp) return alarm;
+            changed = true;
+            return {
+              ...alarm,
+              triggered: true,
+              triggeredAt: ev.timestamp,
+              triggeredPrice: ev.price,
+              triggeredMessage: ev.message,
+              enabled: alarm.repeat ? alarm.enabled : false,
+              updatedAt: Math.max(alarm.updatedAt, ev.timestamp),
+            };
+          });
+          return changed ? next : prev;
+        });
+      }
+    } catch {
+      // Ignore transient network errors
+    }
+  }, []);
+
+  useEffect(() => {
+    reconcileServerEvents();
+    const onVis = () => {
+      if (document.visibilityState === 'visible') reconcileServerEvents();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => document.removeEventListener('visibilitychange', onVis);
+  }, [reconcileServerEvents]);
+
+  // Sync dual-theme class & mobile status bar theme-color
+  useEffect(() => {
+    const root = document.documentElement;
+    if (settings.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) {
+      meta.setAttribute('content', settings.theme === 'dark' ? '#0B0E14' : '#F6F7F9');
+    }
+  }, [settings.theme]);
+
+  // Unlock Web Audio on first user interaction so background chimes can play on Android
+  useEffect(() => {
+    const unlock = () => {
+      unlockAudio();
+      window.removeEventListener('pointerdown', unlock);
+    };
+    window.addEventListener('pointerdown', unlock, { passive: true });
+    return () => window.removeEventListener('pointerdown', unlock);
+  }, []);
+
+  const showToast = useCallback((title: string, message: string) => {
+    const id = `${Date.now()}`;
+    setToast({ id, title, message });
+    setTimeout(() => {
+      setToast((prev) => (prev?.id === id ? null : prev));
+    }, 6500);
+  }, []);
+
+  const runAlarmCheck = useCallback(async () => {
+    if (checkingRef.current) return;
+    const currentAlarms = alarmsRef.current;
+    const activeToCheck = currentAlarms.filter((a) => a.enabled);
+    if (activeToCheck.length === 0) return;
+
+    checkingRef.current = true;
+    setChecking(true);
+    try {
+      const res = await checkAlarmsBatch(exchangesRef.current, activeToCheck);
+      if (!res.ok || !res.evaluations) return;
+
+      const evalMap = new Map(res.evaluations.map((ev) => [ev.alarmId, ev]));
+      const now = res.checkedAt ?? Date.now();
+      const s = settingsRef.current;
+      const newEvents: AlertEvent[] = [];
+
+      setAlarms((prev) =>
+        prev.map((alarm) => {
+          const ev = evalMap.get(alarm.id);
+          if (!ev) return alarm;
+
+          const basePatch: Partial<Alarm> = {
+            lastCheckedAt: ev.checkedAt,
+            lastPrice: ev.price ?? alarm.lastPrice,
+            lastTargetValue: ev.targetValue ?? alarm.lastTargetValue,
+            lastIndicatorValue: ev.indicatorValue ?? alarm.lastIndicatorValue,
+            lastError: ev.error,
+          };
+
+          const isSnoozed = alarm.snoozedUntil && alarm.snoozedUntil > now;
+          const canRepeat =
+            alarm.repeat &&
+            (!alarm.triggeredAt ||
+              now - alarm.triggeredAt >= (alarm.cooldownMinutes || 5) * 60 * 1000);
+
+          const shouldFire =
+            ev.triggered &&
+            !isSnoozed &&
+            ((!alarm.triggered) || canRepeat);
+
+          if (shouldFire) {
+            const eventMsg = `${ev.message} — قیمت: ${formatPrice(ev.price, s.persianDigits)}`;
+            newEvents.push({
+              id: `evt_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              alarmId: alarm.id,
+              exchangeName: alarm.exchangeName,
+              symbol: alarm.symbol,
+              displaySymbol: alarm.displaySymbol,
+              type: alarm.type,
+              price: ev.price ?? 0,
+              message: eventMsg,
+              note: alarm.note,
+              timestamp: now,
+            });
+
+            return {
+              ...alarm,
+              ...basePatch,
+              triggered: true,
+              triggeredAt: now,
+              triggeredPrice: ev.price ?? undefined,
+              triggeredMessage: ev.message,
+              enabled: alarm.repeat ? alarm.enabled : false,
+              updatedAt: now,
+            };
+          }
+
+          return { ...alarm, ...basePatch };
+        })
+      );
+
+      setLastGlobalCheck(now);
+
+      if (newEvents.length > 0) {
+        setHistory((prev) => [...newEvents, ...prev].slice(0, 100));
+        const first = newEvents[0];
+        const firstAlarm = currentAlarms.find((a) => a.id === first.alarmId);
+
+        if (s.soundEnabled) {
+          playAlertSound(firstAlarm?.sound ?? s.soundId);
+        }
+        triggerVibration(s.vibrationEnabled);
+        showToast(
+          `هشدار ${first.displaySymbol} (${first.exchangeName})`,
+          first.message
+        );
+        if (s.notificationsEnabled) {
+          for (const ev of newEvents) {
+            await showSystemNotification(
+              `هشدار ${ev.displaySymbol} — ${ev.exchangeName}`,
+              ev.note ? `${ev.message} | ${ev.note}` : ev.message,
+              `alarm-${ev.alarmId}`
+            );
+          }
+        }
+      }
+    } catch {
+      // Fail quietly on transient network hiccup
+    } finally {
+      checkingRef.current = false;
+      setChecking(false);
+    }
+  }, [showToast]);
+
+  // Background-resilient Web Worker timer for polling
+  useEffect(() => {
+    const intervalMs = Math.max(10, settings.pollIntervalSec) * 1000;
+    const workerCode = `
+      let timer = null;
+      self.onmessage = (e) => {
+        if (e.data === 'stop') {
+          if (timer) clearInterval(timer);
+          timer = null;
+        } else if (typeof e.data === 'number') {
+          if (timer) clearInterval(timer);
+          timer = setInterval(() => self.postMessage('tick'), e.data);
+        }
+      };
+    `;
+
+    let worker: Worker | null = null;
+    let fallbackTimer: number | null = null;
+
+    try {
+      const blob = new Blob([workerCode], { type: 'application/javascript' });
+      const url = URL.createObjectURL(blob);
+      worker = new Worker(url);
+      worker.onmessage = () => {
+        runAlarmCheck();
+      };
+      worker.postMessage(intervalMs);
+      URL.revokeObjectURL(url);
+    } catch {
+      fallbackTimer = window.setInterval(runAlarmCheck, intervalMs);
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        runAlarmCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      if (worker) {
+        worker.postMessage('stop');
+        worker.terminate();
+      }
+      if (fallbackTimer !== null) {
+        clearInterval(fallbackTimer);
+      }
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [settings.pollIntervalSec, runAlarmCheck]);
+
+  // Run one initial check shortly after boot if alarms exist
+  useEffect(() => {
+    if (alarms.some((a) => a.enabled)) {
+      const t = window.setTimeout(runAlarmCheck, 1200);
+      return () => clearTimeout(t);
+    }
+  }, []);
+
+  const handleSaveAlarm = (alarm: Alarm) => {
+    setAlarms((prev) => {
+      const exists = prev.some((a) => a.id === alarm.id);
+      if (exists) {
+        return prev.map((a) => (a.id === alarm.id ? alarm : a));
+      }
+      return [alarm, ...prev];
+    });
+    setTimeout(runAlarmCheck, 400);
+    showToast('ذخیره شد', `آلارم ${alarm.displaySymbol} با موفقیت ثبت شد.`);
+  };
+
+  const handleDeleteAlarm = (id: string) => {
+    setAlarms((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const handleToggleAlarm = (id: string) => {
+    setAlarms((prev) =>
+      prev.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              enabled: !a.enabled,
+              snoozedUntil: undefined,
+              updatedAt: Date.now(),
+            }
+          : a
+      )
+    );
+  };
+
+  const handleResetAlarm = (id: string) => {
+    setAlarms((prev) =>
+      prev.map((a) =>
+        a.id === id
+          ? {
+              ...a,
+              enabled: true,
+              triggered: false,
+              triggeredAt: undefined,
+              triggeredPrice: undefined,
+              triggeredMessage: undefined,
+              snoozedUntil: undefined,
+              updatedAt: Date.now(),
+            }
+          : a
+      )
+    );
+    setTimeout(runAlarmCheck, 400);
+  };
+
+  const handleSnoozeAlarm = (id: string, minutes: number) => {
+    setAlarms((prev) =>
+      prev.map((a) =>
+        a.id === id
+          ? { ...a, snoozedUntil: Date.now() + minutes * 60 * 1000, updatedAt: Date.now() }
+          : a
+      )
+    );
+    showToast('حالت سکوت فعال شد', `این آلارم تا ${minutes} دقیقه آینده هشدار نمی‌دهد.`);
+  };
+
+  const handleSaveExchange = (ex: ExchangeConfig) => {
+    setExchanges((prev) => {
+      const exists = prev.some((e) => e.id === ex.id);
+      if (exists) return prev.map((e) => (e.id === ex.id ? ex : e));
+      return [...prev, ex];
+    });
+    showToast('صرافی ذخیره شد', `تنظیمات صرافی ${ex.name} بروزرسانی شد.`);
+  };
+
+  const handleDeleteExchange = (id: string) => {
+    setExchanges((prev) => prev.filter((e) => e.id !== id));
+  };
+
+  const handleUpdateExchangeStatus = (id: string, patch: Partial<ExchangeConfig>) => {
+    setExchanges((prev) => prev.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  };
+
+  const triggeredCount = alarms.filter((a) => a.triggered).length;
+
+  return (
+    <div className="min-h-dvh bg-[#F6F7F9] text-slate-900 dark:bg-[#0B0E14] dark:text-slate-100">
+      <Header
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        onCreateAlarm={() => {
+          setEditingAlarm(null);
+          setAlarmDraft(null);
+          setModalOpen(true);
+        }}
+      />
+
+      {/* In-app Alert Toast */}
+      {toast && (
+        <div className="fixed top-16 md:top-20 left-4 right-4 sm:left-6 sm:right-auto sm:w-96 z-50 animate-toast-in">
+          <div className="flex items-start gap-3 rounded-2xl border border-blue-500/30 bg-white dark:bg-[#131823] p-4 shadow-2xl">
+            <BellRing className="mt-0.5 h-5 w-5 shrink-0 text-blue-600 dark:text-blue-400" />
+            <div className="min-w-0 flex-1">
+              <div className="text-sm font-bold text-slate-900 dark:text-slate-50">
+                {toast.title}
+              </div>
+              <p className="mt-0.5 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                {toast.message}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="بستن اعلان"
+              className="flex min-h-[32px] min-w-[32px] items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Offline Banner */}
+      {!isOnline && (
+        <div className="bg-amber-500/15 border-b border-amber-500/30 px-4 py-2 text-center text-xs font-medium text-amber-800 dark:text-amber-300">
+          <span className="inline-flex items-center gap-1.5">
+            <WifiOff className="h-3.5 w-3.5" />
+            اتصال اینترنت قطع است — داده‌های ذخیره‌شده نمایش داده می‌شوند.
+          </span>
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="mx-auto max-w-7xl px-4 md:px-6 pt-5 pb-24 md:pb-12">
+        {activeTab === 'alarms' && (
+          <AlarmsView
+            alarms={alarms}
+            history={history}
+            checking={checking}
+            lastGlobalCheck={lastGlobalCheck}
+            persianDigits={settings.persianDigits}
+            onRefreshNow={runAlarmCheck}
+            onCreateAlarm={() => {
+              setEditingAlarm(null);
+              setAlarmDraft(null);
+              setModalOpen(true);
+            }}
+            onEditAlarm={(alarm) => {
+              setEditingAlarm(alarm);
+              setAlarmDraft(null);
+              setModalOpen(true);
+            }}
+            onDeleteAlarm={handleDeleteAlarm}
+            onToggleAlarm={handleToggleAlarm}
+            onResetAlarm={handleResetAlarm}
+            onSnoozeAlarm={handleSnoozeAlarm}
+            onOpenChart={(alarm) => {
+              setChartTarget({
+                exchangeId: alarm.exchangeId,
+                symbol: alarm.symbol,
+                displaySymbol: alarm.displaySymbol,
+                quoteAsset: alarm.quoteAsset,
+              });
+              setActiveTab('chart');
+            }}
+            onClearHistory={() => setHistory([])}
+          />
+        )}
+
+        {activeTab === 'chart' && (
+          <ChartView
+            exchanges={exchanges}
+            alarms={alarms}
+            initialExchangeId={chartTarget?.exchangeId}
+            initialSymbol={chartTarget?.symbol}
+            initialDisplaySymbol={chartTarget?.displaySymbol}
+            initialQuoteAsset={chartTarget?.quoteAsset}
+            persianDigits={settings.persianDigits}
+            theme={settings.theme}
+            onCreateAlarmFromChart={(draft) => {
+              setEditingAlarm(null);
+              setAlarmDraft(draft);
+              setModalOpen(true);
+            }}
+          />
+        )}
+
+        {activeTab === 'exchanges' && (
+          <ExchangesView
+            exchanges={exchanges}
+            persianDigits={settings.persianDigits}
+            onSaveExchange={handleSaveExchange}
+            onDeleteExchange={handleDeleteExchange}
+            onUpdateExchangeStatus={handleUpdateExchangeStatus}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsView
+            settings={settings}
+            onChangeSettings={(patch) => setSettings((prev) => ({ ...prev, ...patch }))}
+            alarms={alarms}
+            exchanges={exchanges}
+            onImportBackup={(data) => {
+              if (Array.isArray(data.alarms)) setAlarms(data.alarms);
+              if (Array.isArray(data.exchanges)) setExchanges(data.exchanges);
+            }}
+          />
+        )}
+      </main>
+
+      <BottomNav
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        triggeredCount={triggeredCount}
+      />
+
+      <AlarmModal
+        open={modalOpen}
+        onClose={() => setModalOpen(false)}
+        exchanges={exchanges}
+        editingAlarm={editingAlarm}
+        draft={alarmDraft}
+        defaultSound={settings.soundId}
+        persianDigits={settings.persianDigits}
+        theme={settings.theme}
+        onSave={handleSaveAlarm}
+      />
+    </div>
+  );
+}

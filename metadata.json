@@ -1,0 +1,6 @@
+{
+  "name": "نبض ارز — آلارم هوشمند کریپتو",
+  "description": "اپلیکیشن مینیمال و قابل نصب روی اندروید برای تنظیم آلارم قیمتی، شکست کندل، درصد تغییر، ترندلاین و اندیکاتورهای تکنیکال با اتصال به صرافی‌های Toobit، Bitunix، LBank، تبدیل، نوبیتکس و بیت۲۴.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

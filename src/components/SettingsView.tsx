@@ -1,0 +1,877 @@
+import React, { useEffect, useRef, useState } from 'react';
+import {
+  BellRing,
+  Check,
+  Copy,
+  Download,
+  Loader2,
+  Moon,
+  Send,
+  Smartphone,
+  Sun,
+  Terminal,
+  Upload,
+  Volume2,
+} from 'lucide-react';
+import {
+  fetchMonitorStatus,
+  fetchVapidPublicKey,
+  registerPushSubscription,
+  testBaleAlert,
+  testRubikaAlert,
+  testServerWebPush,
+  testTelegramAlert,
+  testTermuxAlert,
+  unregisterPushSubscription,
+} from '../lib/api.ts';
+import { ALERT_SOUNDS, playAlertSound, triggerVibration } from '../lib/audio.ts';
+import { formatTimeAgo } from '../lib/format.ts';
+import {
+  getNotificationPermission,
+  requestNotificationPermission,
+  showSystemNotification,
+  subscribeToWebPush,
+  unsubscribeFromWebPush,
+} from '../lib/notifications.ts';
+import type {
+  Alarm,
+  AlertSoundId,
+  AppSettings,
+  ExchangeConfig,
+  ServerMonitorStatus,
+} from '../types.ts';
+import { PWAInstallButton } from './PWAInstallButton.tsx';
+
+interface SettingsViewProps {
+  settings: AppSettings;
+  onChangeSettings: (patch: Partial<AppSettings>) => void;
+  alarms: Alarm[];
+  exchanges: ExchangeConfig[];
+  onImportBackup: (data: { alarms?: Alarm[]; exchanges?: ExchangeConfig[] }) => void;
+}
+
+const TERMUX_CMD = `bash scripts/termux-setup.sh
+bash scripts/termux-start.sh`;
+
+const CAPACITOR_CMD = `npm i -D @capacitor/cli && npm i @capacitor/core @capacitor/android
+npx cap add android
+npm run build && npx cap sync android
+npx cap open android`;
+
+export const SettingsView: React.FC<SettingsViewProps> = ({
+  settings,
+  onChangeSettings,
+  alarms,
+  exchanges,
+  onImportBackup,
+}) => {
+  const [permState, setPermState] = useState(getNotificationPermission());
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const [monitorStatus, setMonitorStatus] = useState<ServerMonitorStatus | null>(null);
+  const [pushBusy, setPushBusy] = useState(false);
+  const [msgBusy, setMsgBusy] = useState(false);
+  const [activeMessenger, setActiveMessenger] = useState<'telegram' | 'bale' | 'rubika'>('telegram');
+  const [termuxBusy, setTermuxBusy] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
+  const [copiedTermux, setCopiedTermux] = useState(false);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    fetchMonitorStatus()
+      .then((res) => {
+        if (res.ok && res.status) setMonitorStatus(res.status);
+      })
+      .catch(() => undefined);
+  }, [
+    settings.serverMonitorEnabled,
+    settings.webPushEnabled,
+    settings.termuxNativeEnabled,
+    settings.telegram.enabled,
+    settings.bale.enabled,
+    settings.rubika.enabled,
+  ]);
+
+  const showTempMsg = (msg: string) => {
+    setFeedback(msg);
+    setTimeout(() => setFeedback(null), 4000);
+  };
+
+  const handleRequestNotif = async () => {
+    const res = await requestNotificationPermission();
+    setPermState(res);
+    if (res === 'granted') {
+      onChangeSettings({ notificationsEnabled: true });
+      await showSystemNotification('MrTFAG Alerts', 'نوتیفیکیشن‌ها با موفقیت فعال شدند.');
+      showTempMsg('مجوز اعلان‌ها فعال شد.');
+    } else if (res === 'denied') {
+      showTempMsg('دسترسی اعلان در مرورگر مسدود است. از تنظیمات گوشی فعال کنید.');
+    }
+  };
+
+  const handleToggleWebPush = async () => {
+    setPushBusy(true);
+    try {
+      if (settings.webPushEnabled) {
+        const endpoint = await unsubscribeFromWebPush();
+        if (endpoint) await unregisterPushSubscription(endpoint);
+        onChangeSettings({ webPushEnabled: false });
+        showTempMsg('اشتراک Web Push غیرفعال شد.');
+      } else {
+        const keyRes = await fetchVapidPublicKey();
+        if (!keyRes.ok || !keyRes.publicKey) {
+          showTempMsg('کلید سرور Web Push دریافت نشد.');
+          return;
+        }
+        const subRes = await subscribeToWebPush(keyRes.publicKey);
+        if (!subRes.ok || !subRes.subscription) {
+          showTempMsg(subRes.error || 'خطا در فعال‌سازی Web Push');
+          return;
+        }
+        const regRes = await registerPushSubscription(subRes.subscription);
+        if (!regRes.ok) {
+          showTempMsg(regRes.error || 'ثبت اشتراک در سرور ناموفق بود.');
+          return;
+        }
+        setPermState(getNotificationPermission());
+        if (regRes.status) setMonitorStatus(regRes.status);
+        onChangeSettings({ webPushEnabled: true, notificationsEnabled: true });
+        showTempMsg('اعلان Web Push سرور فعال شد.');
+      }
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  const handleTestWebPush = async () => {
+    const res = await testServerWebPush();
+    if (res.ok) {
+      showTempMsg('اعلان آزمایشی Web Push از سرور ارسال شد.');
+    } else {
+      showTempMsg(res.error || 'ابتدا Web Push را فعال کنید.');
+    }
+  };
+
+  const handleTestMessenger = async (channel: 'telegram' | 'bale' | 'rubika') => {
+    const cfg = settings[channel];
+    const label = channel === 'telegram' ? 'تلگرام' : channel === 'bale' ? 'بله' : 'روبیکا';
+    if (!cfg.botToken.trim() || !cfg.chatId.trim()) {
+      showTempMsg(`ابتدا توکن ربات و Chat ID ${label} را وارد کنید.`);
+      return;
+    }
+    setMsgBusy(true);
+    try {
+      const res =
+        channel === 'telegram'
+          ? await testTelegramAlert(cfg.botToken, cfg.chatId)
+          : channel === 'bale'
+            ? await testBaleAlert(cfg.botToken, cfg.chatId)
+            : await testRubikaAlert(cfg.botToken, cfg.chatId);
+
+      if (res.ok) {
+        onChangeSettings({ [channel]: { ...cfg, enabled: true } });
+        showTempMsg(`پیام آزمایشی با موفقیت به ${label} شما ارسال شد.`);
+      } else {
+        showTempMsg(res.error || `ارسال پیام به ${label} ناموفق بود.`);
+      }
+    } catch {
+      showTempMsg(`خطا در ارتباط با سرور برای تست ${label}.`);
+    } finally {
+      setMsgBusy(false);
+    }
+  };
+
+  const handleTestTermux = async () => {
+    setTermuxBusy(true);
+    try {
+      const res = await testTermuxAlert();
+      showTempMsg(
+        res.ok
+          ? 'اعلان مستقیم از طریق Termux:API روی گوشی ارسال شد.'
+          : res.error || 'Termux API در این سرور در دسترس نیست.'
+      );
+    } catch {
+      showTempMsg('خطا در تست اعلان Termux.');
+    } finally {
+      setTermuxBusy(false);
+    }
+  };
+
+  const handleTestAlert = async () => {
+    if (settings.soundEnabled) playAlertSound(settings.soundId);
+    triggerVibration(settings.vibrationEnabled);
+    if (permState === 'granted') {
+      await showSystemNotification(
+        'تست هشدار MrTFAG Alerts',
+        'صدای زنگ، لرزش و نوتیفیکیشن به‌درستی کار می‌کنند.'
+      );
+    }
+    showTempMsg('تست هشدار صوتی و اعلان اجرا شد.');
+  };
+
+  const handleDownloadCapacitorConfig = () => {
+    const config = {
+      appId: 'com.mrtfag.alerts',
+      appName: 'MrTFAG Alerts',
+      webDir: 'dist',
+      server: {
+        url: 'http://localhost:3000',
+        cleartext: true,
+        errorPath: 'offline-termux.html',
+      },
+      plugins: {
+        LocalNotifications: {
+          smallIcon: 'ic_stat_icon_config_sample',
+          iconColor: '#3B82F6',
+        },
+        PushNotifications: {
+          presentationOptions: ['badge', 'sound', 'alert'],
+        },
+      },
+    };
+    const blob = new Blob([JSON.stringify(config, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'capacitor.config.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    showTempMsg('فایل capacitor.config.json متصل به localhost:3000 دانلود شد.');
+  };
+
+  const handleCopyCmd = () => {
+    navigator.clipboard?.writeText(CAPACITOR_CMD).catch(() => undefined);
+    setCopiedCmd(true);
+    setTimeout(() => setCopiedCmd(false), 2000);
+  };
+
+  const handleCopyTermux = () => {
+    navigator.clipboard?.writeText(TERMUX_CMD).catch(() => undefined);
+    setCopiedTermux(true);
+    setTimeout(() => setCopiedTermux(false), 2000);
+  };
+
+  const handleExport = () => {
+    const payload = JSON.stringify(
+      { alarms, exchanges, exportedAt: Date.now() },
+      null,
+      2
+    );
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mrtfag-alerts-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showTempMsg('فایل پشتیبان دانلود شد.');
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as { alarms?: Alarm[]; exchanges?: ExchangeConfig[] };
+      if (!parsed.alarms && !parsed.exchanges) {
+        showTempMsg('فایل پشتیبان معتبر نیست.');
+        return;
+      }
+      onImportBackup(parsed);
+      showTempMsg('اطلاعات پشتیبان با موفقیت بازیابی شد.');
+    } catch {
+      showTempMsg('خطا در خواندن فایل JSON.');
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  return (
+    <div className="space-y-6 max-w-3xl">
+      <div>
+        <h1 className="text-xl md:text-2xl font-bold text-slate-900 dark:text-slate-50">
+          تنظیمات و نصب اپلیکیشن
+        </h1>
+        <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+          مدیریت نصب اندروید، Web Push، پیام‌رسان‌های تلگرام، بله و روبیکا، صدای زنگ و ساخت APK.
+        </p>
+      </div>
+
+      {feedback && (
+        <div className="rounded-xl border border-blue-500/25 bg-blue-500/10 px-4 py-3 text-xs font-medium text-blue-700 dark:text-blue-300">
+          {feedback}
+        </div>
+      )}
+
+      {/* 24/7 Server Monitoring & Web Push */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              پایش سرور ۲۴/۷ و Web Push
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              آلارم‌های فعال روی سرور هم پایش می‌شوند تا حتی با بسته بودن صفحه مرورگر، اعلان Web Push یا پیام تلگرام ارسال شود.
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.serverMonitorEnabled}
+            onClick={() =>
+              onChangeSettings({ serverMonitorEnabled: !settings.serverMonitorEnabled })
+            }
+            className={`relative h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
+              settings.serverMonitorEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                settings.serverMonitorEnabled ? 'left-1' : 'right-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        {monitorStatus && (
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
+            <span>آلارم همگام‌شده: {monitorStatus.syncedAlarmCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>دستگاه Web Push: {monitorStatus.pushSubscriberCount}</span>
+            <span aria-hidden="true">·</span>
+            <span>تلگرام: {monitorStatus.telegramConfigured ? 'متصل' : 'غیرفعال'}</span>
+            <span aria-hidden="true">·</span>
+            <span>بله: {monitorStatus.baleConfigured ? 'متصل' : 'غیرفعال'}</span>
+            <span aria-hidden="true">·</span>
+            <span>روبیکا: {monitorStatus.rubikaConfigured ? 'متصل' : 'غیرفعال'}</span>
+            <span aria-hidden="true">·</span>
+            <span>Termux API: {monitorStatus.termuxAvailable ? 'آماده' : 'غیرفعال'}</span>
+            {monitorStatus.persistedAt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>ذخیره روی فایل: فعال</span>
+              </>
+            )}
+            {monitorStatus.lastCycleAt && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span>آخرین بررسی سرور: {formatTimeAgo(monitorStatus.lastCycleAt, settings.persianDigits)}</span>
+              </>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={handleToggleWebPush}
+            disabled={pushBusy}
+            className={`inline-flex min-h-[42px] items-center gap-1.5 rounded-xl px-4 text-xs font-medium cursor-pointer disabled:opacity-50 ${
+              settings.webPushEnabled
+                ? 'border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                : 'bg-blue-600 text-white hover:bg-blue-500'
+            }`}
+          >
+            {pushBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <BellRing className="h-3.5 w-3.5" />}
+            {settings.webPushEnabled ? 'Web Push فعال است (غیرفعال‌سازی)' : 'فعال‌سازی Web Push سرور'}
+          </button>
+
+          {settings.webPushEnabled && (
+            <button
+              type="button"
+              onClick={handleTestWebPush}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              تست Web Push
+            </button>
+          )}
+        </div>
+      </section>
+
+      {/* Termux Local Server + Native Android Alert */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-4">
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <Terminal className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                اجرای سرور روی گوشی (Termux) و هشدار بدون فیلتر
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                با اجرای پروژه داخل Termux، کل سرور روی گوشی خودتان بالا می‌آید و با نصب پکیج <span dir="ltr" className="font-mono">termux-api</span> حتی در صورت قطعی تلگرام یا اینترنت جهانی هم نوتیفیکیشن و صدای مستقیم اندروید دریافت می‌کنید.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.termuxNativeEnabled}
+            onClick={() =>
+              onChangeSettings({ termuxNativeEnabled: !settings.termuxNativeEnabled })
+            }
+            className={`relative h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
+              settings.termuxNativeEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                settings.termuxNativeEnabled ? 'left-1' : 'right-1'
+              }`}
+            />
+          </button>
+        </div>
+
+        <pre
+          dir="ltr"
+          className="overflow-x-auto rounded-xl bg-slate-900 p-3.5 font-mono text-[11px] leading-relaxed text-slate-100"
+        >
+          {TERMUX_CMD}
+        </pre>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={handleCopyTermux}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            {copiedTermux ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedTermux ? 'کپی شد' : 'کپی دستورات Termux'}
+          </button>
+          <button
+            type="button"
+            onClick={handleTestTermux}
+            disabled={termuxBusy}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+          >
+            {termuxBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <BellRing className="h-3.5 w-3.5" />}
+            تست اعلان مستقیم Termux
+          </button>
+        </div>
+      </section>
+
+      {/* Messenger Bots Alert Section (Telegram / Bale / Rubika) */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-4">
+        {(() => {
+          const cfg = settings[activeMessenger];
+          const meta =
+            activeMessenger === 'telegram'
+              ? {
+                  label: 'تلگرام',
+                  desc: 'توکن ربات (@BotFather در تلگرام) و شناسه چت (Chat ID) را وارد کنید.',
+                  tokenPh: '123456789:AAH...',
+                  chatPh: 'مثلاً 123456789 یا @mychannel',
+                }
+              : activeMessenger === 'bale'
+                ? {
+                    label: 'بله',
+                    desc: 'توکن بازوی بله (@BotFather در پیام‌رسان بله) و شناسه چت را وارد کنید تا بدون نیاز به فیلترشکن هشدار دریافت کنید.',
+                    tokenPh: '123456789:abcd...',
+                    chatPh: 'مثلاً 123456789 یا @channel',
+                  }
+                : {
+                    label: 'روبیکا',
+                    desc: 'توکن ربات روبیکا (@BotFather در روبیکا) و شناسه چت (Chat ID) را وارد کنید تا بدون نیاز به فیلترشکن هشدار دریافت کنید.',
+                    tokenPh: 'توکن دریافت‌شده از BotFather روبیکا',
+                    chatPh: 'مثلاً b0QF... یا u0...',
+                  };
+
+          return (
+            <>
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    ارسال هشدار به پیام‌رسان‌ها (تلگرام · بله · روبیکا)
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    {meta.desc}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={cfg.enabled}
+                  onClick={() =>
+                    onChangeSettings({
+                      [activeMessenger]: { ...cfg, enabled: !cfg.enabled },
+                    })
+                  }
+                  className={`relative h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
+                    cfg.enabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                      cfg.enabled ? 'left-1' : 'right-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
+              {/* Channel Selector Tabs */}
+              <div className="grid grid-cols-3 gap-1.5 rounded-xl bg-slate-100 dark:bg-[#0B0E14] p-1">
+                {(
+                  [
+                    { id: 'telegram', label: 'تلگرام' },
+                    { id: 'bale', label: 'بله' },
+                    { id: 'rubika', label: 'روبیکا' },
+                  ] as const
+                ).map((tab) => {
+                  const selected = activeMessenger === tab.id;
+                  const chActive = settings[tab.id].enabled && Boolean(settings[tab.id].botToken);
+                  return (
+                    <button
+                      key={tab.id}
+                      type="button"
+                      onClick={() => setActiveMessenger(tab.id)}
+                      className={`min-h-[38px] rounded-lg px-2 text-xs font-medium transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                        selected
+                          ? 'bg-white dark:bg-[#1E2534] text-slate-900 dark:text-slate-50 shadow-sm'
+                          : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      }`}
+                    >
+                      <span>{tab.label}</span>
+                      {chActive && (
+                        <span className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                          · فعال
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
+                    توکن ربات {meta.label}
+                  </label>
+                  <input
+                    type="password"
+                    dir="ltr"
+                    value={cfg.botToken}
+                    onChange={(e) =>
+                      onChangeSettings({
+                        [activeMessenger]: { ...cfg, botToken: e.target.value },
+                      })
+                    }
+                    placeholder={meta.tokenPh}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs text-slate-500 dark:text-slate-400">
+                    شناسه چت (Chat ID)
+                  </label>
+                  <input
+                    type="text"
+                    dir="ltr"
+                    value={cfg.chatId}
+                    onChange={(e) =>
+                      onChangeSettings({
+                        [activeMessenger]: { ...cfg, chatId: e.target.value },
+                      })
+                    }
+                    placeholder={meta.chatPh}
+                    className="w-full min-h-[42px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 font-mono text-xs text-slate-900 dark:text-slate-100"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => handleTestMessenger(activeMessenger)}
+                disabled={msgBusy}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-50"
+              >
+                {msgBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                ارسال پیام آزمایشی به {meta.label}
+              </button>
+            </>
+          );
+        })()}
+      </section>
+
+      {/* Install PWA Section */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-4">
+        <div>
+          <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            نصب روی گوشی اندروید و آیفون
+          </h2>
+          <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+            MrTFAG Alerts به‌صورت اپلیکیشن وب پیشرو (PWA) طراحی شده و مستقیماً بدون نیاز به فروشگاه روی صفحه اصلی گوشی نصب می‌شود.
+          </p>
+        </div>
+        <PWAInstallButton variant="full" />
+        <div className="rounded-xl bg-slate-50 dark:bg-[#0B0E14] p-3.5 text-xs leading-relaxed text-slate-600 dark:text-slate-400 space-y-1.5">
+          <div className="font-semibold text-slate-800 dark:text-slate-200">
+            نکته برای پایداری بهتر در پس‌زمینه اندروید:
+          </div>
+          <p>
+            ۱. پس از نصب، در تنظیمات گوشی → برنامه‌ها → Chrome / MrTFAG Alerts → مصرف باتری، گزینه Unrestricted را فعال کنید.
+          </p>
+          <p>
+            ۲. مجوز اعلان را تایید کنید و برای بیدار کردن گوشی هنگام بسته بودن مرورگر، Web Push یا ربات تلگرام را فعال کنید.
+          </p>
+        </div>
+      </section>
+
+      {/* Android APK Packaging (Capacitor / TWA) */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-3">
+        <div className="flex items-start gap-2.5">
+          <Smartphone className="mt-0.5 h-5 w-5 shrink-0 text-blue-600 dark:text-blue-400" />
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              دریافت فایل APK اندروید از گیت‌هاب
+            </h2>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              ساخت خودکار APK در پروژه آماده شده است: کافی است کد را به مخزن GitHub خودتان منتقل کنید، در تب <span dir="ltr" className="font-mono">Actions</span> گزینه <span dir="ltr" className="font-mono">Build MrTFAG Alerts Android APK</span> را اجرا کنید و فایل APK آماده (متصل به سرور Termux در <span dir="ltr" className="font-mono">localhost:3000</span>) را دانلود نمایید.
+            </p>
+          </div>
+        </div>
+
+        <pre
+          dir="ltr"
+          className="overflow-x-auto rounded-xl bg-slate-900 p-3.5 font-mono text-[11px] leading-relaxed text-slate-100"
+        >
+          {CAPACITOR_CMD}
+        </pre>
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={handleDownloadCapacitorConfig}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-slate-900 dark:bg-slate-100 px-3.5 text-xs font-medium text-white dark:text-slate-900 hover:opacity-90 cursor-pointer"
+          >
+            <Download className="h-3.5 w-3.5" />
+            دانلود capacitor.config.json
+          </button>
+          <button
+            type="button"
+            onClick={handleCopyCmd}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+            {copiedCmd ? 'کپی شد' : 'کپی دستورات'}
+          </button>
+        </div>
+      </section>
+
+      {/* Alerts & Sound Section */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              اعلان مرورگر و هشدار صوتی
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              وضعیت مجوز اعلان:{' '}
+              {permState === 'granted'
+                ? 'فعال'
+                : permState === 'denied'
+                  ? 'مسدود در مرورگر'
+                  : permState === 'unsupported'
+                    ? 'پشتیبانی نمی‌شود'
+                    : 'هنوز درخواست نشده'}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            {permState !== 'granted' && permState !== 'unsupported' && (
+              <button
+                type="button"
+                onClick={handleRequestNotif}
+                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
+              >
+                <BellRing className="h-3.5 w-3.5" />
+                فعال‌سازی اعلان
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleTestAlert}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              تست هشدار
+            </button>
+          </div>
+        </div>
+
+        <div className="divide-y divide-slate-100 dark:divide-slate-800/70">
+          <div className="flex items-center justify-between py-3">
+            <div>
+              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">پخش صدای هشدار</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">پخش زنگ صوتی هنگام رسیدن به هدف</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.soundEnabled}
+              onClick={() => onChangeSettings({ soundEnabled: !settings.soundEnabled })}
+              className={`relative h-7 w-12 rounded-full transition-colors cursor-pointer ${
+                settings.soundEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+              }`}
+            >
+              <span
+                className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  settings.soundEnabled ? 'left-1' : 'right-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="flex items-center justify-between py-3">
+            <div>
+              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">لرزش گوشی (Vibration)</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">الگوی لرزش هنگام فعال شدن آلارم در اندروید</div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={settings.vibrationEnabled}
+              onClick={() => onChangeSettings({ vibrationEnabled: !settings.vibrationEnabled })}
+              className={`relative h-7 w-12 rounded-full transition-colors cursor-pointer ${
+                settings.vibrationEnabled ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+              }`}
+            >
+              <span
+                className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                  settings.vibrationEnabled ? 'left-1' : 'right-1'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="py-3 space-y-2">
+            <div className="text-sm font-medium text-slate-900 dark:text-slate-100">انتخاب زنگ پیش‌فرض</div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {ALERT_SOUNDS.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  onClick={() => {
+                    onChangeSettings({ soundId: s.id as AlertSoundId });
+                    playAlertSound(s.id);
+                  }}
+                  className={`rounded-xl border px-3 py-2.5 text-right transition-colors cursor-pointer ${
+                    settings.soundId === s.id
+                      ? 'border-blue-500 bg-blue-500/10 text-blue-700 dark:text-blue-300'
+                      : 'border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                  }`}
+                >
+                  <div className="text-xs font-semibold">{s.label}</div>
+                  <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">لمس برای پخش</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
+              <div className="text-sm font-medium text-slate-900 dark:text-slate-100">بازه بررسی قیمت</div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">فاصله زمانی استعلام از صرافی‌ها</div>
+            </div>
+            <select
+              value={settings.pollIntervalSec}
+              onChange={(e) => onChangeSettings({ pollIntervalSec: Number(e.target.value) })}
+              className="min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#0B0E14] px-3 text-xs font-medium text-slate-900 dark:text-slate-100"
+            >
+              <option value={10}>هر ۱۰ ثانیه</option>
+              <option value={15}>هر ۱۵ ثانیه</option>
+              <option value={30}>هر ۳۰ ثانیه</option>
+              <option value={60}>هر ۶۰ ثانیه</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* Appearance & Display */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-3">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+          ظاهر برنامه
+        </h2>
+
+        <div className="flex items-center justify-between py-2">
+          <div className="text-sm text-slate-700 dark:text-slate-200">پوسته رنگی</div>
+          <div className="inline-flex rounded-xl bg-slate-100 dark:bg-[#0B0E14] p-1">
+            <button
+              type="button"
+              onClick={() => onChangeSettings({ theme: 'dark' })}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium cursor-pointer ${
+                settings.theme === 'dark' ? 'bg-[#1E2534] text-white' : 'text-slate-500'
+              }`}
+            >
+              <Moon className="h-3.5 w-3.5" />
+              تاریک
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeSettings({ theme: 'light' })}
+              className={`inline-flex min-h-[36px] items-center gap-1.5 rounded-lg px-3 text-xs font-medium cursor-pointer ${
+                settings.theme === 'light' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'
+              }`}
+            >
+              <Sun className="h-3.5 w-3.5" />
+              روشن
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between border-t border-slate-100 dark:border-slate-800/70 pt-3">
+          <div>
+            <div className="text-sm text-slate-700 dark:text-slate-200">نمایش اعداد فارسی</div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">در صورت خاموش بودن، قیمت‌ها خواناتر با ارقام انگلیسی نمایش داده می‌شوند</div>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={settings.persianDigits}
+            onClick={() => onChangeSettings({ persianDigits: !settings.persianDigits })}
+            className={`relative h-7 w-12 shrink-0 rounded-full transition-colors cursor-pointer ${
+              settings.persianDigits ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span
+              className={`absolute top-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${
+                settings.persianDigits ? 'left-1' : 'right-1'
+              }`}
+            />
+          </button>
+        </div>
+      </section>
+
+      {/* Backup / Restore */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-3">
+        <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+          پشتیبان‌گیری
+        </h2>
+        <p className="text-xs text-slate-500 dark:text-slate-400">
+          تمام آلارم‌ها و صرافی‌های دستی خود را در یک فایل JSON ذخیره یا بازیابی کنید.
+        </p>
+        <div className="flex flex-wrap gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={handleExport}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <Download className="h-4 w-4" />
+            خروجی پشتیبان (JSON)
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+          >
+            <Upload className="h-4 w-4" />
+            بازیابی از فایل
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json"
+            onChange={handleImportFile}
+            className="hidden"
+          />
+        </div>
+      </section>
+    </div>
+  );
+};

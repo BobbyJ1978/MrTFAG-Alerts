@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>MrTFAG Alerts — اتصال به سرور گوشی</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100dvh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+        background: #0b0e14;
+        color: #f1f5f9;
+        font-family: system-ui, -apple-system, sans-serif;
+        box-sizing: border-box;
+      }
+      .card {
+        width: 100%;
+        max-width: 420px;
+        border: 1px solid #1e293b;
+        border-radius: 20px;
+        background: #131823;
+        padding: 24px;
+        text-align: center;
+      }
+      .logo {
+        width: 72px;
+        height: 72px;
+        border-radius: 999px;
+        margin-bottom: 12px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 18px;
+      }
+      p {
+        margin: 0 0 16px;
+        font-size: 13px;
+        line-height: 1.8;
+        color: #94a3b8;
+      }
+      code {
+        display: block;
+        direction: ltr;
+        background: #0b0e14;
+        border: 1px solid #1e293b;
+        border-radius: 12px;
+        padding: 10px 12px;
+        margin: 12px 0 18px;
+        font-family: ui-monospace, monospace;
+        font-size: 12px;
+        color: #93c5fd;
+      }
+      button {
+        width: 100%;
+        min-height: 46px;
+        border: 0;
+        border-radius: 12px;
+        background: #2563eb;
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <img class="logo" src="/logo-mrtfg.png" alt="MrTFAG Alerts" />
+      <h1>سرور گوشی (Termux) هنوز روشن نیست</h1>
+      <p>
+        برای اینکه برنامه با سرور داخل گوشی کار کند، ابتدا برنامه <strong>Termux</strong> را باز کنید و دستور زیر را بزنید:
+      </p>
+      <code>cd ~/mrtfag-alerts && bash scripts/termux-start.sh</code>
+      <p>پس از روشن شدن سرور، دکمه زیر را لمس کنید:</p>
+      <button type="button" onclick="window.location.replace('http://localhost:3000/')">
+        اتصال مجدد به localhost:3000
+      </button>
+    </main>
+  </body>
+</html>
