@@ -6,7 +6,7 @@ export PORT="${PORT:-3000}"
 
 if [ ! -d "node_modules" ]; then
   echo "node_modules not found. Running npm install..."
-  npm install
+  npm install --legacy-peer-deps
 fi
 
 if [ ! -f "dist/index.html" ]; then

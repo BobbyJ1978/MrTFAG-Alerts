@@ -14,7 +14,7 @@ else
 fi
 
 echo "[2/4] Installing Node dependencies..."
-npm install
+npm install --legacy-peer-deps
 
 echo "[3/4] Building production bundle..."
 npm run build
