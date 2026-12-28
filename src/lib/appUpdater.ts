@@ -101,8 +101,15 @@ export async function getInstalledAppVersion(): Promise<InstalledVersionInfo> {
       };
     }
   }
+  const envVersion =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_APP_VERSION === 'string' &&
+    import.meta.env.VITE_APP_VERSION.trim()
+      ? normalizeVersion(import.meta.env.VITE_APP_VERSION)
+      : '1.1.0';
   return {
-    versionName: '1.1.0',
+    versionName: envVersion,
     versionCode: 0,
   };
 }

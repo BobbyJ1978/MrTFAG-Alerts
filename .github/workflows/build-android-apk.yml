@@ -67,6 +67,8 @@ jobs:
           key: mrtfag-debug-keystore-v1
 
       - name: Install dependencies and build web bundle
+        env:
+          VITE_APP_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           npm install --legacy-peer-deps
           npm run build

@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Plus } from 'lucide-react';
+import { getInstalledAppVersion } from '../lib/appUpdater.ts';
 
 export type NavTab = 'alarms' | 'chart' | 'exchanges' | 'settings';
 
@@ -21,21 +22,38 @@ export const Header: React.FC<HeaderProps> = ({
   onSelectTab,
   onCreateAlarm,
 }) => {
+  const [appVersion, setAppVersion] = useState('1.1.0');
+
+  useEffect(() => {
+    getInstalledAppVersion()
+      .then((info) => {
+        if (info?.versionName) setAppVersion(info.versionName);
+      })
+      .catch(() => undefined);
+  }, []);
+
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200/80 dark:border-slate-800/80 bg-[#F6F7F9]/90 dark:bg-[#0B0E14]/90 backdrop-blur-md pt-safe">
       <div className="mx-auto flex h-14 md:h-16 max-w-7xl items-center justify-between gap-4 md:gap-8 px-4 md:px-6">
-        {/* Zone 1: Brand Emblem + Wordmark */}
+        {/* Zone 1: Brand Emblem + Wordmark + Version */}
         <button
           type="button"
           onClick={() => onSelectTab('alarms')}
-          className="inline-flex items-center gap-2.5 text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-2.5 whitespace-nowrap shrink-0 cursor-pointer"
         >
           <img
             src="/logo-mrtfg.png"
             alt="MrTFAG Alerts"
             className="h-9 w-9 md:h-10 md:w-10 shrink-0 rounded-full object-contain"
           />
-          <span dir="ltr">MrTFAG Alerts</span>
+          <span className="flex flex-col items-start text-left leading-tight" dir="ltr">
+            <span className="text-base md:text-lg font-bold tracking-tight text-slate-900 dark:text-slate-50">
+              MrTFAG Alerts
+            </span>
+            <span className="text-[11px] font-mono font-medium text-slate-500 dark:text-slate-400">
+              v{appVersion}
+            </span>
+          </span>
         </button>
 
         {/* Zone 2: Desktop single-line nav links */}
