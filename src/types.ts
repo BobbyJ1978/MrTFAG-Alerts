@@ -217,6 +217,7 @@ export interface AppSettings {
   pollIntervalSec: number;
   persianDigits: boolean;
   serverMonitorEnabled: boolean;
+  nativeForegroundEnabled: boolean;
   webPushEnabled: boolean;
   termuxNativeEnabled: boolean;
   telegram: TelegramSettings;

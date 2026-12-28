@@ -143,6 +143,64 @@ function hasExecutable(binName: string): boolean {
   return false;
 }
 
+const ALARM_WAV_FILE = path.join(DATA_DIR, 'alarm.wav');
+
+function ensureAlarmWavFile(): string | null {
+  try {
+    if (!ALARM_WAV_FILE.startsWith(DATA_DIR + path.sep)) return null;
+    if (fs.existsSync(ALARM_WAV_FILE)) return ALARM_WAV_FILE;
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+
+    const sampleRate = 22050;
+    const durationSec = 2.4;
+    const numSamples = Math.floor(sampleRate * durationSec);
+    const dataSize = numSamples * 2;
+    const buffer = Buffer.alloc(44 + dataSize);
+
+    buffer.write('RIFF', 0);
+    buffer.writeUInt32LE(36 + dataSize, 4);
+    buffer.write('WAVE', 8);
+    buffer.write('fmt ', 12);
+    buffer.writeUInt32LE(16, 16); // PCM chunk size
+    buffer.writeUInt16LE(1, 20); // PCM format
+    buffer.writeUInt16LE(1, 22); // Mono
+    buffer.writeUInt32LE(sampleRate, 24);
+    buffer.writeUInt32LE(sampleRate * 2, 28);
+    buffer.writeUInt16LE(2, 32);
+    buffer.writeUInt16LE(16, 34);
+    buffer.write('data', 36);
+    buffer.writeUInt32LE(dataSize, 40);
+
+    // 3 crisp ascending double-beeps (880Hz / 1174Hz / 1568Hz)
+    const tones = [
+      { start: 0.0, end: 0.25, freq: 880 },
+      { start: 0.32, end: 0.57, freq: 1174.66 },
+      { start: 0.64, end: 0.96, freq: 1567.98 },
+      { start: 1.25, end: 1.50, freq: 880 },
+      { start: 1.57, end: 1.82, freq: 1174.66 },
+      { start: 1.89, end: 2.30, freq: 1567.98 },
+    ];
+
+    for (let i = 0; i < numSamples; i++) {
+      const t = i / sampleRate;
+      let sample = 0;
+      for (const tone of tones) {
+        if (t >= tone.start && t <= tone.end) {
+          const env = Math.min(1, (t - tone.start) * 40, (tone.end - t) * 30);
+          sample = Math.sin(2 * Math.PI * tone.freq * t) * env * 0.78;
+          break;
+        }
+      }
+      buffer.writeInt16LE(Math.max(-32767, Math.min(32767, Math.round(sample * 32767))), 44 + i * 2);
+    }
+
+    fs.writeFileSync(ALARM_WAV_FILE, buffer, { mode: 0o600 });
+    return ALARM_WAV_FILE;
+  } catch {
+    return null;
+  }
+}
+
 export function isTermuxApiAvailable(): boolean {
   return hasExecutable('termux-notification');
 }
@@ -171,8 +229,8 @@ export async function sendTermuxAlert(payload: {
   const safeTitle = cleanArgText(payload.title, 90) || 'MrTFAG Alerts';
   const safeBody = cleanArgText(payload.body, 260) || 'هشدار جدید قیمت';
 
-  try {
-    await execFileAsync(
+  const tasks: Array<Promise<unknown>> = [
+    execFileAsync(
       'termux-notification',
       [
         '--id',
@@ -185,21 +243,32 @@ export async function sendTermuxAlert(payload: {
         'max',
         '--sound',
         '--vibrate',
-        '250,150,250,150,400',
+        '300,150,300,150,500',
       ],
-      { timeout: 6000 }
-    );
+      { timeout: 12000 }
+    ),
+  ];
 
-    if (hasExecutable('termux-vibrate')) {
-      execFileAsync('termux-vibrate', ['-d', '600', '-f'], { timeout: 4000 }).catch(() => undefined);
-    }
-    return { ok: true };
-  } catch {
-    return {
-      ok: false,
-      error: 'خطا در اجرای termux-notification. مطمئن شوید اپلیکیشن Termux:API هم نصب شده و مجوز اعلان دارد.',
-    };
+  if (hasExecutable('termux-vibrate')) {
+    tasks.push(execFileAsync('termux-vibrate', ['-d', '700', '-f'], { timeout: 6000 }));
   }
+
+  if (hasExecutable('termux-media-player')) {
+    const wavPath = ensureAlarmWavFile();
+    if (wavPath) {
+      tasks.push(execFileAsync('termux-media-player', ['play', wavPath], { timeout: 8000 }));
+    }
+  }
+
+  const results = await Promise.allSettled(tasks);
+  const notifOk = results[0].status === 'fulfilled';
+  if (notifOk) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error: 'خطا در اجرای termux-notification. مطمئن شوید اپلیکیشن Termux:API (از F-Droid) هم نصب شده، باتری آن Unrestricted و مجوز اعلان آن فعال است.',
+  };
 }
 
 export function getVapidPublicKey(): string {

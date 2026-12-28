@@ -1,6 +1,16 @@
+import {
+  fireNativeAlarmNotification,
+  getNativeAndroidStatus,
+  isCapacitorNative,
+  requestNativeNotificationPermission,
+} from './nativeBridge.ts';
+
 export type NotifPermissionState = NotificationPermission | 'unsupported';
 
 export function getNotificationPermission(): NotifPermissionState {
+  if (isCapacitorNative()) {
+    return 'granted';
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
   }
@@ -8,6 +18,12 @@ export function getNotificationPermission(): NotifPermissionState {
 }
 
 export async function requestNotificationPermission(): Promise<NotifPermissionState> {
+  if (isCapacitorNative()) {
+    const ok = await requestNativeNotificationPermission();
+    if (ok) return 'granted';
+    const status = await getNativeAndroidStatus();
+    return status?.notificationPermissionGranted ? 'granted' : 'denied';
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) {
     return 'unsupported';
   }
@@ -24,6 +40,15 @@ export async function showSystemNotification(
   body: string,
   tag = 'nabdarz-alert'
 ): Promise<boolean> {
+  if (isCapacitorNative()) {
+    return fireNativeAlarmNotification({
+      title,
+      body,
+      tag,
+      playAlarmSound: false,
+      vibrate: false,
+    });
+  }
   if (typeof window === 'undefined' || !('Notification' in window)) return false;
   if (Notification.permission !== 'granted') return false;
 

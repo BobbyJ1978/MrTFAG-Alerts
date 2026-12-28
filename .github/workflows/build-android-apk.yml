@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       server_url:
-        description: 'Server URL for the APK (default: Termux localhost)'
+        description: 'Optional remote server URL (leave empty for 100% standalone APK)'
         required: false
-        default: 'http://localhost:3000'
+        default: ''
   push:
     branches:
       - main
@@ -23,7 +23,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Setup Java 21
         uses: actions/setup-java@v4
@@ -36,24 +36,30 @@ jobs:
           npm install --legacy-peer-deps
           npm run build
 
-      - name: Configure Capacitor Android wrapper
+      - name: Configure Standalone Capacitor Android App
         env:
-          APK_SERVER_URL: ${{ inputs.server_url || 'http://localhost:3000' }}
+          APK_SERVER_URL: ${{ inputs.server_url || '' }}
         run: |
-          npm install --no-save --legacy-peer-deps @capacitor/core @capacitor/cli @capacitor/android
+          npm install --no-save --legacy-peer-deps @capacitor/cli@^9.2.0 @capacitor/android@^9.2.0
           node -e '
             const fs = require("node:fs");
-            const serverUrl = process.env.APK_SERVER_URL || "http://localhost:3000";
+            const serverUrl = (process.env.APK_SERVER_URL || "").trim();
             const cfg = {
               appId: "com.mrtfag.alerts",
               appName: "MrTFAG Alerts",
               webDir: "dist",
-              server: {
-                url: serverUrl,
-                cleartext: serverUrl.startsWith("http://localhost") || serverUrl.startsWith("http://127.0.0.1"),
-                errorPath: "offline-termux.html"
+              plugins: {
+                CapacitorHttp: {
+                  enabled: true
+                }
               }
             };
+            if (serverUrl) {
+              cfg.server = {
+                url: serverUrl,
+                cleartext: serverUrl.startsWith("http://localhost") || serverUrl.startsWith("http://127.0.0.1")
+              };
+            }
             fs.writeFileSync("capacitor.config.json", JSON.stringify(cfg, null, 2));
           '
           npx cap add android

@@ -3,18 +3,18 @@ import express from 'express';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { evaluateAlarm } from './src/lib/indicators.ts';
+import { runAlarmEvaluationBatchWith } from './src/lib/alarmEngine.ts';
+import { rankTickerSearchResults } from './src/lib/exchangeCore.ts';
 import type {
   Alarm,
   AlarmEvaluationResult,
   AlertEvent,
-  Candle,
   ExchangeConfig,
   MessengerBotSettings,
   TelegramSettings,
   Timeframe,
 } from './src/types.ts';
-import { getExchangeKlines, getExchangeTickers } from './server/exchanges.ts';
+import { getExchangeKlines, getExchangeTickers, safeFetchJson } from './server/exchanges.ts';
 import {
   addPushSubscriber,
   broadcastWebPush,
@@ -81,160 +81,23 @@ async function runAlarmEvaluationBatch(
   exchanges: ExchangeConfig[],
   alarms: Alarm[]
 ): Promise<{ evaluations: AlarmEvaluationResult[]; checkedAt: number }> {
-  const exchangeMap = new Map<string, ExchangeConfig>();
-  for (const ex of exchanges) {
-    exchangeMap.set(ex.id, ex);
-  }
-  const now = Date.now();
-
-  const uniqueExchangeIds = [...new Set(alarms.map((a) => a.exchangeId))];
-  const tickerByExchange = new Map<string, Map<string, { price: number; change24h: number | null }>>();
-  const exchangeErrors = new Map<string, string>();
-
-  await Promise.all(
-    uniqueExchangeIds.map(async (exId) => {
-      const cfg = exchangeMap.get(exId);
-      if (!cfg) {
-        exchangeErrors.set(exId, 'تنظیمات صرافی یافت نشد.');
-        return;
-      }
-      try {
-        const list = await getExchangeTickers(cfg);
-        const map = new Map<string, { price: number; change24h: number | null }>();
-        for (const t of list) {
-          map.set(t.symbol.toUpperCase(), { price: t.price, change24h: t.change24h });
-          map.set(t.symbol.toUpperCase().replace(/[-_/]/g, ''), { price: t.price, change24h: t.change24h });
-        }
-        tickerByExchange.set(exId, map);
-      } catch (err) {
-        exchangeErrors.set(
-          exId,
-          err instanceof Error ? err.message : 'خطا در دریافت قیمت از صرافی'
-        );
-      }
-    })
-  );
-
-  // Deduplicate kline requests needed for candleClose, indicator, volume, combo, or trendline close
-  const klineCacheLocal = new Map<string, Candle[]>();
-  const klineErrorsLocal = new Map<string, string>();
-  const klineTasks: Array<{ key: string; cfg: ExchangeConfig; symbol: string; tf: Timeframe }> = [];
-  const seenKeys = new Set<string>();
-
-  for (const alarm of alarms) {
-    if (!alarm.enabled) continue;
-    const needsKlines =
-      alarm.candleClose ||
-      alarm.type === 'indicator' ||
-      alarm.type === 'volume' ||
-      alarm.type === 'combo' ||
-      (alarm.type === 'trendline' && alarm.candleClose);
-    if (!needsKlines) continue;
-    const cfg = exchangeMap.get(alarm.exchangeId);
-    if (!cfg || exchangeErrors.has(alarm.exchangeId)) continue;
-    const key = `${alarm.exchangeId}|${alarm.symbol}|${alarm.timeframe}`;
-    if (!seenKeys.has(key)) {
-      seenKeys.add(key);
-      klineTasks.push({ key, cfg, symbol: alarm.symbol, tf: alarm.timeframe });
-    }
-  }
-
-  await Promise.all(
-    klineTasks.map(async ({ key, cfg, symbol, tf }) => {
-      try {
-        const candles = await getExchangeKlines(cfg, symbol, tf, 160);
-        klineCacheLocal.set(key, candles);
-      } catch (err) {
-        klineErrorsLocal.set(
-          key,
-          err instanceof Error ? err.message : 'خطا در دریافت کندل'
-        );
-      }
-    })
-  );
-
-  const evaluations: AlarmEvaluationResult[] = alarms.map((alarm) => {
-    const exErr = exchangeErrors.get(alarm.exchangeId);
-    if (exErr) {
-      return {
-        alarmId: alarm.id,
-        price: null,
-        change24h: null,
-        targetValue: alarm.lastTargetValue ?? alarm.targetPrice ?? null,
-        indicatorValue: null,
-        triggered: false,
-        message: exErr,
-        error: exErr,
-        checkedAt: now,
-      };
-    }
-
-    const exTickers = tickerByExchange.get(alarm.exchangeId);
-    const quote =
-      exTickers?.get(alarm.symbol.toUpperCase()) ??
-      exTickers?.get(alarm.symbol.toUpperCase().replace(/[-_/]/g, ''));
-
-    if (!quote) {
-      const msg = `نماد ${alarm.displaySymbol} در لیست لحظه‌ای صرافی یافت نشد.`;
-      return {
-        alarmId: alarm.id,
-        price: null,
-        change24h: null,
-        targetValue: alarm.lastTargetValue ?? alarm.targetPrice ?? null,
-        indicatorValue: null,
-        triggered: false,
-        message: msg,
-        error: msg,
-        checkedAt: now,
-      };
-    }
-
-    const klineKey = `${alarm.exchangeId}|${alarm.symbol}|${alarm.timeframe}`;
-    const candles = klineCacheLocal.get(klineKey) ?? [];
-    const klineErr = klineErrorsLocal.get(klineKey);
-
-    if (
-      (alarm.type === 'indicator' || alarm.type === 'volume' || alarm.type === 'combo' || alarm.candleClose) &&
-      candles.length === 0 &&
-      klineErr
-    ) {
-      return {
-        alarmId: alarm.id,
-        price: quote.price,
-        change24h: quote.change24h,
-        targetValue: alarm.lastTargetValue ?? alarm.targetPrice ?? null,
-        indicatorValue: null,
-        triggered: false,
-        message: klineErr,
-        error: klineErr,
-        checkedAt: now,
-      };
-    }
-
-    const result = evaluateAlarm(alarm, quote.price, quote.change24h, candles, now);
-    return {
-      alarmId: alarm.id,
-      price: quote.price,
-      change24h: quote.change24h,
-      targetValue: result.targetValue,
-      indicatorValue: result.indicatorValue,
-      triggered: result.triggered,
-      message: result.message,
-      checkedAt: now,
-    };
-  });
-
-  return { evaluations, checkedAt: now };
+  return runAlarmEvaluationBatchWith(exchanges, alarms, safeFetchJson);
 }
 
 // Background 24/7 server-side monitor loop (fires Web Push & Telegram even when browser is closed)
 let monitorBusy = false;
+let monitorCycleCount = 0;
 async function runServerMonitorCycle() {
   if (monitorBusy) return;
   const state = getSyncedState();
   if (!state.enabled) return;
   const activeAlarms = state.alarms.filter((a) => a.enabled);
   if (activeAlarms.length === 0) return;
+
+  if (monitorCycleCount % 9 === 0) {
+    console.log(`[Monitor] Active check #${monitorCycleCount + 1} (${activeAlarms.length} alarm(s)) @ ${new Date().toLocaleTimeString()}`);
+  }
+  monitorCycleCount += 1;
 
   monitorBusy = true;
   try {
@@ -303,44 +166,50 @@ async function runServerMonitorCycle() {
         const title = `هشدار ${ev.displaySymbol} — ${ev.exchangeName}`;
         const body = ev.note ? `${ev.message}\n${ev.note}` : ev.message;
 
-        await broadcastWebPush({
-          title,
-          body,
-          tag: `alarm-${ev.alarmId}`,
-          url: '/',
-        });
-
+        const deliveries: Array<Promise<unknown>> = [];
         if (state.termuxNativeEnabled) {
-          await sendTermuxAlert({
+          deliveries.push(
+            sendTermuxAlert({
+              title,
+              body,
+              tag: `alarm-${ev.alarmId}`,
+            }).then((r) => {
+              if (!r.ok && r.error) {
+                console.warn(`[Monitor] Termux alert skipped: ${r.error}`);
+              }
+            })
+          );
+        }
+
+        deliveries.push(
+          broadcastWebPush({
             title,
             body,
             tag: `alarm-${ev.alarmId}`,
-          });
-        }
+            url: '/',
+          })
+        );
 
         if (state.telegram.enabled && state.telegram.botToken && state.telegram.chatId) {
-          await sendTelegramMessage(
-            state.telegram.botToken,
-            state.telegram.chatId,
-            `${title}\n${body}`
+          deliveries.push(
+            sendTelegramMessage(state.telegram.botToken, state.telegram.chatId, `${title}\n${body}`)
           );
         }
 
         if (state.bale.enabled && state.bale.botToken && state.bale.chatId) {
-          await sendBaleMessage(
-            state.bale.botToken,
-            state.bale.chatId,
-            `${title}\n${body}`
+          deliveries.push(
+            sendBaleMessage(state.bale.botToken, state.bale.chatId, `${title}\n${body}`)
           );
         }
 
         if (state.rubika.enabled && state.rubika.botToken && state.rubika.chatId) {
-          await sendRubikaMessage(
-            state.rubika.botToken,
-            state.rubika.chatId,
-            `${title}\n${body}`
+          deliveries.push(
+            sendRubikaMessage(state.rubika.botToken, state.rubika.chatId, `${title}\n${body}`)
           );
         }
+
+        await Promise.allSettled(deliveries);
+        console.log(`[Monitor] Triggered ${ev.displaySymbol} (${ev.exchangeName}) @ ${new Date(checkedAt).toLocaleTimeString()}`);
       }
     }
   } catch {
@@ -403,31 +272,9 @@ app.post('/api/market/search', async (req, res) => {
   }
 
   const exchange = parsed.data.exchange as ExchangeConfig;
-  const q = parsed.data.query.trim().toUpperCase().replace(/[\s/\\-]+/g, '');
-
   try {
     const tickers = await getExchangeTickers(exchange);
-    const ranked = tickers
-      .map((t) => {
-        const symNorm = t.symbol.toUpperCase().replace(/[\s/_-]+/g, '');
-        const baseNorm = t.baseAsset.toUpperCase();
-        if (!q) {
-          const popular = ['BTC', 'ETH', 'SOL', 'XRP', 'DOGE', 'TON', 'BNB', 'USDT', 'PEPE', 'SUI', 'AVAX', 'ADA'];
-          const popIdx = popular.indexOf(baseNorm);
-          return { t, score: popIdx === -1 ? 500 : popIdx * 10 + (t.quoteAsset === 'USDT' ? 0 : 3) };
-        }
-        if (baseNorm === q) return { t, score: t.quoteAsset === 'USDT' ? 0 : 2 };
-        if (symNorm === q) return { t, score: 1 };
-        if (baseNorm.startsWith(q)) return { t, score: 10 + (t.quoteAsset === 'USDT' ? 0 : 5) };
-        if (symNorm.startsWith(q)) return { t, score: 25 };
-        if (symNorm.includes(q)) return { t, score: 50 };
-        return null;
-      })
-      .filter((x): x is { t: (typeof tickers)[number]; score: number } => x !== null)
-      .sort((a, b) => a.score - b.score || (b.t.volume24h ?? 0) - (a.t.volume24h ?? 0))
-      .slice(0, parsed.data.limit)
-      .map((x) => x.t);
-
+    const ranked = rankTickerSearchResults(tickers, parsed.data.query, parsed.data.limit);
     res.json({ ok: true, results: ranked, totalMarkets: tickers.length });
   } catch (err) {
     res.status(502).json({

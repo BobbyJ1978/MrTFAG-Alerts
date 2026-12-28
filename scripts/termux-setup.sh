@@ -6,8 +6,9 @@ echo "  MrTFAG Alerts - Termux Installer"
 echo "=========================================="
 
 if command -v pkg >/dev/null 2>&1; then
-  echo "[1/4] Updating Termux packages..."
+  echo "[1/4] Updating & upgrading Termux packages..."
   pkg update -y
+  pkg upgrade -y -o Dpkg::Options::="--force-confnew"
   pkg install -y nodejs-lts git termux-api
 else
   echo "[1/4] Skipping pkg install (non-Termux environment)."

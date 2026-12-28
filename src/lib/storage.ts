@@ -17,6 +17,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   pollIntervalSec: 15,
   persianDigits: false,
   serverMonitorEnabled: true,
+  nativeForegroundEnabled: true,
   webPushEnabled: false,
   termuxNativeEnabled: true,
   telegram: {

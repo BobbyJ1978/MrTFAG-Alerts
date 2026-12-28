@@ -11,6 +11,16 @@ import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { checkAlarmsBatch, pullServerEvents, syncServerMonitor } from './lib/api.ts';
 import { playAlertSound, triggerVibration, unlockAudio } from './lib/audio.ts';
 import { formatPrice } from './lib/format.ts';
+import {
+  fireNativeAlarmNotification,
+  isCapacitorNative,
+  sendBaleNative,
+  sendRubikaNative,
+  sendTelegramNative,
+  startNativeMonitorService,
+  stopNativeMonitorService,
+  subscribeNativeBackgroundTicks,
+} from './lib/nativeBridge.ts';
 import { showSystemNotification } from './lib/notifications.ts';
 import {
   loadAlarms,
@@ -70,8 +80,18 @@ export default function App() {
   useEffect(() => saveHistory(history), [history]);
   useEffect(() => saveSettings(settings), [settings]);
 
-  // Sync alarms & alert channels to 24/7 server monitor
+  // Sync alarms & alert channels to 24/7 server monitor (web/Termux) or Android ForegroundService (APK)
   useEffect(() => {
+    if (isCapacitorNative()) {
+      const activeCount = alarms.filter((a) => a.enabled).length;
+      if (settings.nativeForegroundEnabled && activeCount > 0) {
+        startNativeMonitorService(settings.pollIntervalSec, activeCount).catch(() => undefined);
+      } else {
+        stopNativeMonitorService().catch(() => undefined);
+      }
+      return;
+    }
+
     const timer = window.setTimeout(() => {
       syncServerMonitor({
         enabled: settings.serverMonitorEnabled,
@@ -88,6 +108,8 @@ export default function App() {
     alarms,
     exchanges,
     settings.serverMonitorEnabled,
+    settings.nativeForegroundEnabled,
+    settings.pollIntervalSec,
     settings.termuxNativeEnabled,
     settings.telegram,
     settings.bale,
@@ -256,16 +278,57 @@ export default function App() {
         setHistory((prev) => [...newEvents, ...prev].slice(0, 100));
         const first = newEvents[0];
         const firstAlarm = currentAlarms.find((a) => a.id === first.alarmId);
+        const chosenSound = firstAlarm?.sound ?? s.soundId;
 
-        if (s.soundEnabled) {
-          playAlertSound(firstAlarm?.sound ?? s.soundId);
+        if (s.soundEnabled && !isCapacitorNative()) {
+          playAlertSound(chosenSound);
         }
-        triggerVibration(s.vibrationEnabled);
+        if (!isCapacitorNative()) {
+          triggerVibration(s.vibrationEnabled);
+        }
         showToast(
           `هشدار ${first.displaySymbol} (${first.exchangeName})`,
           first.message
         );
-        if (s.notificationsEnabled) {
+
+        if (isCapacitorNative()) {
+          for (const ev of newEvents) {
+            const alarmObj = currentAlarms.find((a) => a.id === ev.alarmId);
+            const title = `هشدار ${ev.displaySymbol} — ${ev.exchangeName}`;
+            const body = ev.note ? `${ev.message} | ${ev.note}` : ev.message;
+
+            if (s.notificationsEnabled || s.soundEnabled || s.vibrationEnabled) {
+              await fireNativeAlarmNotification({
+                title,
+                body,
+                tag: `alarm-${ev.alarmId}`,
+                soundId: alarmObj?.sound ?? s.soundId,
+                vibrate: s.vibrationEnabled,
+                playAlarmSound: s.soundEnabled,
+              });
+            }
+
+            const deliveries: Array<Promise<unknown>> = [];
+            if (s.telegram.enabled && s.telegram.botToken && s.telegram.chatId) {
+              deliveries.push(
+                sendTelegramNative(s.telegram.botToken, s.telegram.chatId, `${title}\n${body}`)
+              );
+            }
+            if (s.bale.enabled && s.bale.botToken && s.bale.chatId) {
+              deliveries.push(
+                sendBaleNative(s.bale.botToken, s.bale.chatId, `${title}\n${body}`)
+              );
+            }
+            if (s.rubika.enabled && s.rubika.botToken && s.rubika.chatId) {
+              deliveries.push(
+                sendRubikaNative(s.rubika.botToken, s.rubika.chatId, `${title}\n${body}`)
+              );
+            }
+            if (deliveries.length > 0) {
+              await Promise.allSettled(deliveries);
+            }
+          }
+        } else if (s.notificationsEnabled) {
           for (const ev of newEvents) {
             await showSystemNotification(
               `هشدار ${ev.displaySymbol} — ${ev.exchangeName}`,
@@ -315,6 +378,15 @@ export default function App() {
       fallbackTimer = window.setInterval(runAlarmCheck, intervalMs);
     }
 
+    let unsubscribeNative: (() => void) | null = null;
+    if (isCapacitorNative()) {
+      subscribeNativeBackgroundTicks(() => {
+        runAlarmCheck();
+      }).then((unsub) => {
+        unsubscribeNative = unsub;
+      });
+    }
+
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         runAlarmCheck();
@@ -323,6 +395,9 @@ export default function App() {
     document.addEventListener('visibilitychange', onVisibility);
 
     return () => {
+      if (unsubscribeNative) {
+        unsubscribeNative();
+      }
       if (worker) {
         worker.postMessage('stop');
         worker.terminate();
