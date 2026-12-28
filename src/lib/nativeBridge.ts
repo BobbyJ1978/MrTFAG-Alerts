@@ -20,6 +20,7 @@ interface MrTFAGNativePlugin {
     playAlarmSound?: boolean;
   }): Promise<{ ok: boolean }>;
   testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<{ ok: boolean }>;
+  previewSound(options: { soundId?: string }): Promise<{ ok: boolean }>;
   getNativeStatus(): Promise<NativeAndroidStatus>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
   requestBatteryOptimizationExemption(): Promise<{ opened: boolean }>;
@@ -311,6 +312,16 @@ export async function testNativeAlarmSound(
   if (!isCapacitorNative()) return false;
   try {
     const res = await MrTFAGNative.testAlarmSound({ soundId, vibrate });
+    return Boolean(res?.ok);
+  } catch {
+    return false;
+  }
+}
+
+export async function previewNativeAlarmSound(soundId: AlertSoundId): Promise<boolean> {
+  if (!isCapacitorNative()) return false;
+  try {
+    const res = await MrTFAGNative.previewSound({ soundId });
     return Boolean(res?.ok);
   } catch {
     return false;

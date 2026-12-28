@@ -8,11 +8,13 @@ import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
 import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
 import android.media.AudioManager;
+import android.media.AudioTrack;
 import android.media.MediaPlayer;
-import android.media.RingtoneManager;
-import android.media.ToneGenerator;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -40,11 +42,12 @@ import com.getcapacitor.annotation.PermissionCallback;
     }
 )
 public class MrTFAGNativePlugin extends Plugin {
-    private static final String ALARM_CHANNEL_ID = "mrtfag_price_alarms_v2";
+    private static final String ALARM_CHANNEL_ID = "mrtfag_price_alarms_v3";
     private static volatile MrTFAGNativePlugin activeInstance;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private MediaPlayer activeMediaPlayer;
+    private AudioFocusRequest activeFocusRequest;
 
     @Override
     public void load() {
@@ -106,13 +109,14 @@ public class MrTFAGNativePlugin extends Plugin {
         String title = call.getString("title", "MrTFAG Alerts");
         String body = call.getString("body", "هشدار قیمت فعال شد");
         String tag = call.getString("tag", "mrtfag-alarm");
+        String soundId = call.getString("soundId", "chime");
         boolean vibrate = call.getBoolean("vibrate", true);
         boolean playAlarmSound = call.getBoolean("playAlarmSound", true);
 
         postLockScreenNotification(title, body, tag);
 
         if (playAlarmSound) {
-            playNativeAlarmTone();
+            playNativeAlarmTone(soundId);
         }
         if (vibrate) {
             triggerNativeVibration();
@@ -125,16 +129,26 @@ public class MrTFAGNativePlugin extends Plugin {
 
     @PluginMethod
     public void testAlarmSound(PluginCall call) {
+        String soundId = call.getString("soundId", "chime");
         boolean vibrate = call.getBoolean("vibrate", true);
         postLockScreenNotification(
             "تست آلارم MrTFAG Alerts",
             "صدای زنگ، لرزش و نمایش اعلان روی صفحه قفل آماده است.",
             "mrtfag-sound-test"
         );
-        playNativeAlarmTone();
+        playNativeAlarmTone(soundId);
         if (vibrate) {
             triggerNativeVibration();
         }
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void previewSound(PluginCall call) {
+        String soundId = call.getString("soundId", "chime");
+        playNativeAlarmTone(soundId);
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
@@ -230,15 +244,8 @@ public class MrTFAGNativePlugin extends Plugin {
             channel.setVibrationPattern(new long[]{0, 300, 150, 300, 150, 450});
             channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
             channel.setBypassDnd(true);
-
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_ALARM)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build();
-            Uri alarmUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
-            if (alarmUri != null) {
-                channel.setSound(alarmUri, attrs);
-            }
+            // Sound is played reliably via embedded res/raw WAV in MediaPlayer/AudioTrack so channels never conflict or mute
+            channel.setSound(null, null);
 
             NotificationManager manager = (NotificationManager) getContext().getSystemService(Context.NOTIFICATION_SERVICE);
             if (manager != null) {
@@ -280,6 +287,27 @@ public class MrTFAGNativePlugin extends Plugin {
         }
     }
 
+    private int resolveRawSoundRes(String soundId) {
+        if ("digital".equals(soundId)) return R.raw.alarm_digital;
+        if ("ascending".equals(soundId)) return R.raw.alarm_ascending;
+        if ("pulse".equals(soundId)) return R.raw.alarm_pulse;
+        return R.raw.alarm_chime;
+    }
+
+    private int pickBestAudioUsage(AudioManager am) {
+        if (am == null) return AudioAttributes.USAGE_ALARM;
+        try {
+            int alarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
+            int musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
+            int ringVol = am.getStreamVolume(AudioManager.STREAM_RING);
+            if (alarmVol > 0) return AudioAttributes.USAGE_ALARM;
+            if (musicVol > 0) return AudioAttributes.USAGE_MEDIA;
+            if (ringVol > 0) return AudioAttributes.USAGE_NOTIFICATION_RINGTONE;
+        } catch (Exception ignored) {
+        }
+        return AudioAttributes.USAGE_ALARM;
+    }
+
     private synchronized void releaseMediaPlayer() {
         try {
             if (activeMediaPlayer != null) {
@@ -292,27 +320,53 @@ public class MrTFAGNativePlugin extends Plugin {
         } catch (Exception ignored) {
             activeMediaPlayer = null;
         }
+        try {
+            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeFocusRequest != null) {
+                am.abandonAudioFocusRequest(activeFocusRequest);
+                activeFocusRequest = null;
+            }
+        } catch (Exception ignored) {
+        }
     }
 
-    private void playNativeAlarmTone() {
+    private void playNativeAlarmTone(String soundId) {
         mainHandler.post(() -> {
             releaseMediaPlayer();
-            try {
-                Uri soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM);
-                if (soundUri == null) {
-                    soundUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+            Context ctx = getContext();
+            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+            int usage = pickBestAudioUsage(am);
+            AudioAttributes attrs = new AudioAttributes.Builder()
+                .setUsage(usage)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build();
+
+            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    activeFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                        .setAudioAttributes(attrs)
+                        .build();
+                    am.requestAudioFocus(activeFocusRequest);
+                } catch (Exception ignored) {
                 }
-                if (soundUri != null) {
+            }
+
+            try {
+                int rawId = resolveRawSoundRes(soundId);
+                AssetFileDescriptor afd = ctx.getResources().openRawResourceFd(rawId);
+                if (afd != null) {
                     MediaPlayer mp = new MediaPlayer();
-                    mp.setAudioAttributes(
-                        new AudioAttributes.Builder()
-                            .setUsage(AudioAttributes.USAGE_ALARM)
-                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                            .build()
-                    );
-                    mp.setDataSource(getContext(), soundUri);
+                    mp.setAudioAttributes(attrs);
+                    mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+                    afd.close();
                     mp.setLooping(false);
+                    mp.setVolume(1.0f, 1.0f);
                     mp.setOnCompletionListener(player -> releaseMediaPlayer());
+                    mp.setOnErrorListener((player, what, extra) -> {
+                        releaseMediaPlayer();
+                        playFallbackAudioTrack(attrs);
+                        return true;
+                    });
                     mp.prepare();
                     mp.start();
                     activeMediaPlayer = mp;
@@ -323,13 +377,50 @@ public class MrTFAGNativePlugin extends Plugin {
                 releaseMediaPlayer();
             }
 
-            try {
-                ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_ALARM, 95);
-                tg.startTone(ToneGenerator.TONE_CDMA_ALERT_CALL_GUARD, 900);
-                mainHandler.postDelayed(tg::release, 1100);
-            } catch (Exception ignored) {
-            }
+            playFallbackAudioTrack(attrs);
         });
+    }
+
+    private void playFallbackAudioTrack(AudioAttributes attrs) {
+        new Thread(() -> {
+            AudioTrack track = null;
+            try {
+                int sampleRate = 22050;
+                int totalSamples = (int) (sampleRate * 1.1);
+                short[] pcm = new short[totalSamples];
+                for (int i = 0; i < totalSamples; i++) {
+                    double t = (double) i / sampleRate;
+                    double freq = t < 0.35 ? 880.0 : (t < 0.70 ? 1174.66 : 1567.98);
+                    double env = 0.85;
+                    pcm[i] = (short) (Math.sin(2.0 * Math.PI * freq * t) * env * 30000);
+                }
+                AudioFormat format = new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(sampleRate)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build();
+                int bufBytes = pcm.length * 2;
+                track = new AudioTrack(
+                    attrs,
+                    format,
+                    bufBytes,
+                    AudioTrack.MODE_STATIC,
+                    AudioManager.AUDIO_SESSION_ID_GENERATE
+                );
+                track.write(pcm, 0, pcm.length);
+                track.play();
+                Thread.sleep(1250);
+            } catch (Exception ignored) {
+            } finally {
+                if (track != null) {
+                    try {
+                        track.stop();
+                        track.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }).start();
     }
 
     private void triggerNativeVibration() {

@@ -16,6 +16,7 @@ export default defineConfig(() => {
         filename: 'sw.ts',
         registerType: 'autoUpdate',
         includeAssets: [
+          'favicon.ico',
           'favicon-32x32.png',
           'logo-mrtfg.png',
           'apple-touch-icon.png',

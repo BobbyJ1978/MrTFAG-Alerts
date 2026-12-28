@@ -1,3 +1,4 @@
+import { isCapacitorNative, previewNativeAlarmSound } from './nativeBridge.ts';
 import type { AlertSoundId } from '../types.ts';
 
 export const ALERT_SOUNDS: Array<{ id: AlertSoundId; label: string; desc: string }> = [
@@ -51,6 +52,11 @@ function playTone(
 }
 
 export function playAlertSound(soundId: AlertSoundId = 'chime'): void {
+  if (isCapacitorNative()) {
+    previewNativeAlarmSound(soundId).catch(() => undefined);
+    return;
+  }
+
   const ctx = getAudioContext();
   if (!ctx) return;
 
