@@ -10,9 +10,7 @@ public class MainActivity extends BridgeActivity {
         super.onCreate(savedInstanceState);
     }
 
-    @Override
-    public void onPause() {
-        super.onPause();
+    private void keepWebViewAliveIfMonitoring() {
         if (MrTFAGForegroundService.isRunning()) {
             try {
                 if (this.getBridge() != null && this.getBridge().getWebView() != null) {
@@ -22,5 +20,17 @@ public class MainActivity extends BridgeActivity {
             } catch (Exception ignored) {
             }
         }
+    }
+
+    @Override
+    public void onPause() {
+        super.onPause();
+        keepWebViewAliveIfMonitoring();
+    }
+
+    @Override
+    public void onStop() {
+        super.onStop();
+        keepWebViewAliveIfMonitoring();
     }
 }

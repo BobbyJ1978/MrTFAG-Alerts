@@ -39,6 +39,7 @@ import {
 import { ALERT_SOUNDS, playAlertSound, triggerVibration } from '../lib/audio.ts';
 import { formatTimeAgo } from '../lib/format.ts';
 import {
+  exportNativeBackupJson,
   getNativeAndroidStatus,
   isCapacitorNative,
   requestBatteryOptimizationExemption,
@@ -254,8 +255,13 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
   const handleTestAlert = async () => {
     if (isNativeApk) {
+      const status = await getNativeAndroidStatus();
+      if (status && !status.notificationPermissionGranted) {
+        await requestNativeNotificationPermission();
+        refreshNativeStatus();
+      }
       await testNativeAlarmSound(settings.soundId, settings.vibrationEnabled);
-      showTempMsg('تست صدای آلارم اندروید، لرزش و اعلان صفحه قفل اجرا شد.');
+      showTempMsg('تست صدای آلارم، لرزش و اعلان در نوار بالای گوشی اجرا شد.');
       return;
     }
     if (settings.soundEnabled) playAlertSound(settings.soundId);
@@ -323,17 +329,35 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setTimeout(() => setCopiedTermux(false), 2000);
   };
 
-  const handleExport = () => {
+  const handleExport = async () => {
+    const filename = `mrtfag-alerts-backup-${new Date().toISOString().slice(0, 10)}.json`;
     const payload = JSON.stringify(
       { alarms, exchanges, exportedAt: Date.now() },
       null,
       2
     );
+
+    if (isNativeApk) {
+      const res = await exportNativeBackupJson(filename, payload);
+      if (res.ok) {
+        if (res.savedToDownloads && res.shareOpened) {
+          showTempMsg(`فایل پشتیبان (${res.filename || filename}) در پوشه Downloads ذخیره و پنجره ذخیره/ارسال باز شد.`);
+        } else if (res.savedToDownloads) {
+          showTempMsg(`فایل پشتیبان با نام ${res.filename || filename} در پوشه Downloads گوشی ذخیره شد.`);
+        } else {
+          showTempMsg('پنجره ذخیره و اشتراک‌گذاری فایل پشتیبان باز شد.');
+        }
+      } else {
+        showTempMsg(res.error || 'خطا در خروجی گرفتن فایل پشتیبان.');
+      }
+      return;
+    }
+
     const blob = new Blob([payload], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `mrtfag-alerts-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
     showTempMsg('فایل پشتیبان دانلود شد.');

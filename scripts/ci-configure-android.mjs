@@ -43,6 +43,7 @@ const updatePathsXml = `<?xml version="1.0" encoding="utf-8"?>
 <paths>
   <cache-path name="apk_updates" path="updates/" />
   <files-path name="apk_files" path="updates/" />
+  <files-path name="backups" path="backups/" />
 </paths>
 `;
 fs.writeFileSync(path.join(xmlDir, 'mrtfag_update_paths.xml'), updatePathsXml, 'utf8');
@@ -136,12 +137,24 @@ for (const entry of fs.readdirSync(resDir)) {
 }
 
 const drawableDir = path.join(resDir, 'drawable');
-if (fs.existsSync(drawableDir)) {
-  for (const file of ['ic_launcher_background.xml', 'ic_launcher_foreground.xml']) {
-    const p = path.join(drawableDir, file);
-    if (fs.existsSync(p)) fs.rmSync(p, { force: true });
-  }
+fs.mkdirSync(drawableDir, { recursive: true });
+for (const file of ['ic_launcher_background.xml', 'ic_launcher_foreground.xml']) {
+  const p = path.join(drawableDir, file);
+  if (fs.existsSync(p)) fs.rmSync(p, { force: true });
 }
+
+const notifStatIconXml = `<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M12,22c1.1,0 2,-0.9 2,-2h-4c0,1.1 0.9,2 2,2zM18,16v-5c0,-3.07 -1.63,-5.64 -4.5,-6.32V4c0,-0.83 -0.67,-1.5 -1.5,-1.5s-1.5,0.67 -1.5,1.5v0.68C7.64,5.36 6,7.92 6,11v5l-2,2v1h16v-1l-2,-2z"/>
+</vector>
+`;
+fs.writeFileSync(path.join(drawableDir, 'ic_stat_mrtfag.xml'), notifStatIconXml, 'utf8');
 
 // Copy crisp density-matched circular transparent PNG icons into mipmap-* folders
 const densityMap = [

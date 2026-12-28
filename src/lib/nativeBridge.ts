@@ -20,6 +20,14 @@ export interface NativeUpdateInstallResult {
   error?: string;
 }
 
+export interface NativeBackupExportResult {
+  ok: boolean;
+  savedToDownloads?: boolean;
+  shareOpened?: boolean;
+  filename?: string;
+  error?: string;
+}
+
 interface MrTFAGNativePlugin {
   startMonitorService(options: { intervalSec: number; activeCount: number }): Promise<{ running: boolean }>;
   stopMonitorService(): Promise<{ running: boolean }>;
@@ -31,8 +39,9 @@ interface MrTFAGNativePlugin {
     vibrate?: boolean;
     playAlarmSound?: boolean;
   }): Promise<{ ok: boolean }>;
-  testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<{ ok: boolean }>;
+  testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<{ ok: boolean; notificationGranted?: boolean }>;
   previewSound(options: { soundId?: string }): Promise<{ ok: boolean }>;
+  exportBackupJson(options: { filename: string; json: string }): Promise<NativeBackupExportResult>;
   getNativeStatus(): Promise<NativeAndroidStatus>;
   getAppVersion(): Promise<NativeAppVersion>;
   downloadAndInstallUpdate(options: { apkUrl: string }): Promise<NativeUpdateInstallResult>;
@@ -406,5 +415,19 @@ export async function downloadAndInstallNativeUpdate(
     return await MrTFAGNative.downloadAndInstallUpdate({ apkUrl });
   } catch {
     return { ok: false, error: 'امکان ارتباط با ماژول بروزرسانی اندروید برقرار نشد.' };
+  }
+}
+
+export async function exportNativeBackupJson(
+  filename: string,
+  json: string
+): Promise<NativeBackupExportResult> {
+  if (!isCapacitorNative()) {
+    return { ok: false, error: 'فقط داخل اپلیکیشن اندروید پشتیبانی می‌شود.' };
+  }
+  try {
+    return await MrTFAGNative.exportBackupJson({ filename, json });
+  } catch {
+    return { ok: false, error: 'امکان ذخیره‌سازی فایل پشتیبان در اندروید برقرار نشد.' };
   }
 }

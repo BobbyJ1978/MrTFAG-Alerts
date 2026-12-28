@@ -18,7 +18,9 @@ import { playAlertSound, triggerVibration, unlockAudio } from './lib/audio.ts';
 import { formatPrice } from './lib/format.ts';
 import {
   fireNativeAlarmNotification,
+  getNativeAndroidStatus,
   isCapacitorNative,
+  requestNativeNotificationPermission,
   sendBaleNative,
   sendRubikaNative,
   sendTelegramNative,
@@ -206,6 +208,21 @@ export default function App() {
     setTimeout(() => {
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 6500);
+  }, []);
+
+  // Request Android 13+ notification permission automatically inside APK so taskbar alerts never drop silently
+  useEffect(() => {
+    if (!isCapacitorNative()) return;
+    const permTimer = window.setTimeout(() => {
+      getNativeAndroidStatus()
+        .then((status) => {
+          if (status && !status.notificationPermissionGranted) {
+            return requestNativeNotificationPermission();
+          }
+        })
+        .catch(() => undefined);
+    }, 1200);
+    return () => clearTimeout(permTimer);
   }, []);
 
   // Silent startup update check inside standalone APK
@@ -465,6 +482,15 @@ export default function App() {
       }
       return [alarm, ...prev];
     });
+    if (isCapacitorNative() && alarm.enabled) {
+      getNativeAndroidStatus()
+        .then((status) => {
+          if (status && !status.notificationPermissionGranted) {
+            return requestNativeNotificationPermission();
+          }
+        })
+        .catch(() => undefined);
+    }
     setTimeout(runAlarmCheck, 400);
     showToast('ذخیره شد', `آلارم ${alarm.displaySymbol} با موفقیت ثبت شد.`);
   };
