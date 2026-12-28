@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { BellRing, WifiOff, X } from 'lucide-react';
+import { ArrowDownToLine, BellRing, Loader2, WifiOff, X } from 'lucide-react';
 import { AlarmModal, type AlarmDraft } from './components/AlarmModal.tsx';
 import { AlarmsView } from './components/AlarmsView.tsx';
 import { BottomNav } from './components/BottomNav.tsx';
@@ -9,6 +9,11 @@ import { Header, type NavTab } from './components/Header.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
 import { useOnlineStatus } from './hooks/useOnlineStatus.ts';
 import { checkAlarmsBatch, pullServerEvents, syncServerMonitor } from './lib/api.ts';
+import {
+  checkForAppUpdate,
+  installAppUpdate,
+  type UpdateCheckResult,
+} from './lib/appUpdater.ts';
 import { playAlertSound, triggerVibration, unlockAudio } from './lib/audio.ts';
 import { formatPrice } from './lib/format.ts';
 import {
@@ -63,6 +68,9 @@ export default function App() {
   const [checking, setChecking] = useState(false);
   const [lastGlobalCheck, setLastGlobalCheck] = useState<number | null>(null);
   const [toast, setToast] = useState<ToastBanner | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<UpdateCheckResult | null>(null);
+  const [updateBannerDismissed, setUpdateBannerDismissed] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
 
   // Refs to avoid stale closures inside background worker loop
   const alarmsRef = useRef(alarms);
@@ -199,6 +207,38 @@ export default function App() {
       setToast((prev) => (prev?.id === id ? null : prev));
     }, 6500);
   }, []);
+
+  // Silent startup update check inside standalone APK
+  useEffect(() => {
+    if (!isCapacitorNative()) return;
+    const t = window.setTimeout(() => {
+      checkForAppUpdate()
+        .then((res) => {
+          if (res.ok && res.updateAvailable && res.latest?.apkUrl) {
+            setAvailableUpdate(res);
+          }
+        })
+        .catch(() => undefined);
+    }, 2500);
+    return () => clearTimeout(t);
+  }, []);
+
+  const handleInstallBannerUpdate = async () => {
+    const apkUrl = availableUpdate?.latest?.apkUrl;
+    if (!apkUrl || installingUpdate) return;
+    setInstallingUpdate(true);
+    try {
+      const res = await installAppUpdate(apkUrl);
+      if (!res.ok) {
+        showToast(
+          res.needsInstallPermission ? 'نیاز به مجوز نصب' : 'خطا در بروزرسانی',
+          res.error || 'بروزرسانی انجام نشد.'
+        );
+      }
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
 
   const runAlarmCheck = useCallback(async () => {
     if (checkingRef.current) return;
@@ -544,6 +584,42 @@ export default function App() {
           </span>
         </div>
       )}
+
+      {/* In-App APK Update Banner */}
+      {availableUpdate?.updateAvailable &&
+        availableUpdate.latest?.apkUrl &&
+        !updateBannerDismissed && (
+          <div className="border-b border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5">
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-medium text-emerald-900 dark:text-emerald-200">
+                نسخه جدید <span dir="ltr" className="font-mono font-bold">{availableUpdate.latest.tagName}</span> روی گیت‌هاب منتشر شده است.
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleInstallBannerUpdate}
+                  disabled={installingUpdate}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer disabled:opacity-60"
+                >
+                  {installingUpdate ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <ArrowDownToLine className="h-3.5 w-3.5" />
+                  )}
+                  {installingUpdate ? 'در حال دانلود...' : 'آپدیت برنامه'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setUpdateBannerDismissed(true)}
+                  aria-label="بستن پیام آپدیت"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/20 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
       {/* Main Content */}
       <main className="mx-auto max-w-7xl px-4 md:px-6 pt-5 pb-24 md:pb-12">

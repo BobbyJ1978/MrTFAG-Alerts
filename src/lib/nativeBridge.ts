@@ -8,6 +8,18 @@ export interface NativeAndroidStatus {
   androidSdk: number;
 }
 
+export interface NativeAppVersion {
+  versionName: string;
+  versionCode: number;
+  packageName: string;
+}
+
+export interface NativeUpdateInstallResult {
+  ok: boolean;
+  needsInstallPermission?: boolean;
+  error?: string;
+}
+
 interface MrTFAGNativePlugin {
   startMonitorService(options: { intervalSec: number; activeCount: number }): Promise<{ running: boolean }>;
   stopMonitorService(): Promise<{ running: boolean }>;
@@ -22,6 +34,8 @@ interface MrTFAGNativePlugin {
   testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<{ ok: boolean }>;
   previewSound(options: { soundId?: string }): Promise<{ ok: boolean }>;
   getNativeStatus(): Promise<NativeAndroidStatus>;
+  getAppVersion(): Promise<NativeAppVersion>;
+  downloadAndInstallUpdate(options: { apkUrl: string }): Promise<NativeUpdateInstallResult>;
   requestNotificationPermission(): Promise<{ granted: boolean }>;
   requestBatteryOptimizationExemption(): Promise<{ opened: boolean }>;
   addListener(
@@ -370,5 +384,27 @@ export async function subscribeNativeBackgroundTicks(
     };
   } catch {
     return () => undefined;
+  }
+}
+
+export async function getNativeAppVersion(): Promise<NativeAppVersion | null> {
+  if (!isCapacitorNative()) return null;
+  try {
+    return await MrTFAGNative.getAppVersion();
+  } catch {
+    return null;
+  }
+}
+
+export async function downloadAndInstallNativeUpdate(
+  apkUrl: string
+): Promise<NativeUpdateInstallResult> {
+  if (!isCapacitorNative()) {
+    return { ok: false, error: 'نصب مستقیم APK فقط داخل اپلیکیشن اندروید پشتیبانی می‌شود.' };
+  }
+  try {
+    return await MrTFAGNative.downloadAndInstallUpdate({ apkUrl });
+  } catch {
+    return { ok: false, error: 'امکان ارتباط با ماژول بروزرسانی اندروید برقرار نشد.' };
   }
 }

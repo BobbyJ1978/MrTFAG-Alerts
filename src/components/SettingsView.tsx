@@ -1,11 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   BellRing,
   Check,
   Copy,
   Download,
+  ExternalLink,
   Loader2,
   Moon,
+  RefreshCw,
   Send,
   ShieldCheck,
   Smartphone,
@@ -25,6 +28,14 @@ import {
   testTermuxAlert,
   unregisterPushSubscription,
 } from '../lib/api.ts';
+import {
+  checkForAppUpdate,
+  getInstalledAppVersion,
+  GITHUB_RELEASES_PAGE,
+  installAppUpdate,
+  type InstalledVersionInfo,
+  type UpdateCheckResult,
+} from '../lib/appUpdater.ts';
 import { ALERT_SOUNDS, playAlertSound, triggerVibration } from '../lib/audio.ts';
 import { formatTimeAgo } from '../lib/format.ts';
 import {
@@ -85,7 +96,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [termuxBusy, setTermuxBusy] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [copiedTermux, setCopiedTermux] = useState(false);
+  const [installedVersion, setInstalledVersion] = useState<InstalledVersionInfo>({
+    versionName: '1.1.0',
+    versionCode: 0,
+  });
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    getInstalledAppVersion()
+      .then((v) => setInstalledVersion(v))
+      .catch(() => undefined);
+  }, []);
 
   const refreshNativeStatus = () => {
     if (!isNativeApk) return;
@@ -334,6 +358,40 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const res = await checkForAppUpdate();
+      setUpdateResult(res);
+      setInstalledVersion(res.installed);
+      if (!res.ok) {
+        showTempMsg(res.error || 'بررسی نسخه جدید ناموفق بود.');
+      } else if (res.updateAvailable) {
+        showTempMsg(`نسخه جدید ${res.latest?.tagName} روی گیت‌هاب آماده نصب است!`);
+      } else {
+        showTempMsg('برنامه شما روی آخرین نسخه است.');
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    const apkUrl = updateResult?.latest?.apkUrl;
+    if (!apkUrl || installingUpdate) return;
+    setInstallingUpdate(true);
+    try {
+      const res = await installAppUpdate(apkUrl);
+      if (res.ok) {
+        showTempMsg('فایل نسخه جدید دانلود شد؛ لطفاً در صفحه بازشده دکمه Update / Install را بزنید.');
+      } else {
+        showTempMsg(res.error || 'خطا در نصب نسخه جدید.');
+      }
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
+
   return (
     <div className="space-y-6 max-w-3xl">
       <div>
@@ -433,6 +491,111 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
         </section>
       )}
+
+      {/* App Version & GitHub Auto-Updater */}
+      <section className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#131823] p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-2.5">
+            <ArrowDownToLine className="mt-0.5 h-5 w-5 shrink-0 text-blue-600 dark:text-blue-400" />
+            <div>
+              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                نسخه برنامه و بروزرسانی از GitHub
+              </h2>
+              <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                نسخه فعلی:{' '}
+                <span dir="ltr" className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                  v{installedVersion.versionName}
+                  {installedVersion.versionCode > 0 ? ` (Build ${installedVersion.versionCode})` : ''}
+                </span>
+                {updateResult?.ok && updateResult.latest && (
+                  <>
+                    {' · '}آخرین نسخه گیت‌هاب:{' '}
+                    <span dir="ltr" className="font-mono font-semibold text-emerald-600 dark:text-emerald-400">
+                      {updateResult.latest.tagName}
+                      {updateResult.latest.buildNumber ? ` (Build ${updateResult.latest.buildNumber})` : ''}
+                    </span>
+                  </>
+                )}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={handleCheckUpdate}
+            disabled={checkingUpdate || installingUpdate}
+            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer disabled:opacity-50"
+          >
+            {checkingUpdate ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="h-3.5 w-3.5" />
+            )}
+            {checkingUpdate ? 'در حال بررسی...' : 'بررسی آپدیت'}
+          </button>
+        </div>
+
+        {updateResult && !updateResult.ok && updateResult.error && (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/25 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300">
+            {updateResult.error}
+          </div>
+        )}
+
+        {updateResult?.ok && updateResult.updateAvailable && updateResult.latest && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3.5 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-xs font-semibold text-emerald-900 dark:text-emerald-200">
+                نسخه جدید <span dir="ltr" className="font-mono">{updateResult.latest.tagName}</span> آماده دانلود و نصب است
+                {updateResult.latest.apkSizeBytes
+                  ? ` (${(updateResult.latest.apkSizeBytes / (1024 * 1024)).toFixed(1)} MB)`
+                  : ''}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {isNativeApk && updateResult.latest.apkUrl ? (
+                <button
+                  type="button"
+                  onClick={handleInstallUpdate}
+                  disabled={installingUpdate}
+                  className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-500 cursor-pointer disabled:opacity-60"
+                >
+                  {installingUpdate ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <ArrowDownToLine className="h-4 w-4" />
+                  )}
+                  {installingUpdate
+                    ? 'در حال دانلود و آماده‌سازی...'
+                    : 'دانلود و نصب آپدیت روی گوشی'}
+                </button>
+              ) : (
+                <a
+                  href={updateResult.latest.apkUrl || updateResult.latest.releasePageUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-xs font-semibold text-white hover:bg-emerald-500"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  دانلود APK جدید از گیت‌هاب
+                </a>
+              )}
+            </div>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+          <span>آلارم‌ها و تنظیمات ذخیره شده شما پس از نصب آپدیت حفظ می‌شوند.</span>
+          <a
+            href={GITHUB_RELEASES_PAGE}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-flex items-center gap-1 font-medium text-blue-600 dark:text-blue-400 hover:underline"
+          >
+            صفحه Releases گیت‌هاب
+            <ExternalLink className="h-3 w-3" />
+          </a>
+        </div>
+      </section>
 
       {/* 24/7 Server Monitoring & Web Push (Web / Server mode only) */}
       {!isNativeApk && (

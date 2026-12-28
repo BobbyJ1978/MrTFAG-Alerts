@@ -5,6 +5,7 @@ const androidRoot = path.resolve(process.cwd(), 'android');
 const appMainDir = path.join(androidRoot, 'app', 'src', 'main');
 const resDir = path.join(appMainDir, 'res');
 const manifestPath = path.join(appMainDir, 'AndroidManifest.xml');
+const buildGradlePath = path.join(androidRoot, 'app', 'build.gradle');
 const javaPkgDir = path.join(appMainDir, 'java', 'com', 'mrtfag', 'alerts');
 const templateDir = path.resolve(process.cwd(), 'android-src');
 
@@ -13,7 +14,18 @@ if (!fs.existsSync(manifestPath)) {
   process.exit(1);
 }
 
-// 1. Network security config: enforce HTTPS everywhere (no cleartext external traffic)
+// 0. Sync versionCode & versionName into app/build.gradle
+if (fs.existsSync(buildGradlePath)) {
+  let gradle = fs.readFileSync(buildGradlePath, 'utf8');
+  const vCode = Math.max(1, Number.parseInt(process.env.APP_VERSION_CODE || '1', 10) || 1);
+  const vName = (process.env.APP_VERSION_NAME || '1.1.0').replace(/[^0-9A-Za-z._-]/g, '') || '1.1.0';
+  gradle = gradle
+    .replace(/versionCode\s+\d+/, `versionCode ${vCode}`)
+    .replace(/versionName\s+"[^"]*"/, `versionName "${vName}"`);
+  fs.writeFileSync(buildGradlePath, gradle, 'utf8');
+}
+
+// 1. Network security config & FileProvider paths for APK self-updates
 const xmlDir = path.join(resDir, 'xml');
 fs.mkdirSync(xmlDir, { recursive: true });
 const netSecXml = `<?xml version="1.0" encoding="utf-8"?>
@@ -27,7 +39,15 @@ const netSecXml = `<?xml version="1.0" encoding="utf-8"?>
 `;
 fs.writeFileSync(path.join(xmlDir, 'network_security_config.xml'), netSecXml, 'utf8');
 
-// 2. Patch AndroidManifest.xml with required permissions, networkSecurityConfig, and ForegroundService
+const updatePathsXml = `<?xml version="1.0" encoding="utf-8"?>
+<paths>
+  <cache-path name="apk_updates" path="updates/" />
+  <files-path name="apk_files" path="updates/" />
+</paths>
+`;
+fs.writeFileSync(path.join(xmlDir, 'mrtfag_update_paths.xml'), updatePathsXml, 'utf8');
+
+// 2. Patch AndroidManifest.xml with permissions, networkSecurityConfig, ForegroundService, and update FileProvider
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 if (!manifest.includes('android:networkSecurityConfig')) {
@@ -45,6 +65,7 @@ const requiredPermissions = [
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.VIBRATE',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
+  'android.permission.REQUEST_INSTALL_PACKAGES',
 ];
 
 for (const perm of requiredPermissions) {
@@ -64,6 +85,20 @@ if (!manifest.includes('MrTFAGForegroundService')) {
             android:foregroundServiceType="dataSync" />
     </application>`;
   manifest = manifest.replace('</application>', serviceDecl);
+}
+
+if (!manifest.includes('.updateprovider')) {
+  const providerDecl = `        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="\${applicationId}.updateprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/mrtfag_update_paths" />
+        </provider>
+    </application>`;
+  manifest = manifest.replace('</application>', providerDecl);
 }
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
@@ -100,7 +135,6 @@ for (const entry of fs.readdirSync(resDir)) {
   }
 }
 
-// Also remove any adaptive background/foreground XML files if present in drawable
 const drawableDir = path.join(resDir, 'drawable');
 if (fs.existsSync(drawableDir)) {
   for (const file of ['ic_launcher_background.xml', 'ic_launcher_foreground.xml']) {
@@ -133,4 +167,4 @@ for (const [density, srcFile] of densityMap) {
   if (fs.existsSync(staleFg)) fs.rmSync(staleFg, { force: true });
 }
 
-console.log('Configured standalone Android permissions, ForegroundService, raw WAV alarm sounds, and transparent circular MrTFAG icons.');
+console.log('Configured Android versioning, FileProvider, ForegroundService, WAV alarm sounds, and transparent circular icons.');

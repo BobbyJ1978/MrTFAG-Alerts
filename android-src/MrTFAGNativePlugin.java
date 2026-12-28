@@ -7,6 +7,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetFileDescriptor;
 import android.media.AudioAttributes;
@@ -26,7 +27,14 @@ import android.os.VibratorManager;
 import android.provider.Settings;
 import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.Locale;
 import com.getcapacitor.PermissionState;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
@@ -217,6 +225,210 @@ public class MrTFAGNativePlugin extends Plugin {
         JSObject ret = new JSObject();
         ret.put("opened", opened);
         call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void getAppVersion(PluginCall call) {
+        Context ctx = getContext();
+        String versionName = "1.1.0";
+        long versionCode = 1L;
+        try {
+            PackageInfo pInfo = ctx.getPackageManager().getPackageInfo(ctx.getPackageName(), 0);
+            if (pInfo.versionName != null) {
+                versionName = pInfo.versionName;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                versionCode = pInfo.getLongVersionCode();
+            } else {
+                versionCode = pInfo.versionCode;
+            }
+        } catch (Exception ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("versionName", versionName);
+        ret.put("versionCode", versionCode);
+        ret.put("packageName", ctx.getPackageName());
+        call.resolve(ret);
+    }
+
+    private boolean isAllowedGitHubHost(String host) {
+        if (host == null) return false;
+        String lower = host.toLowerCase(Locale.US);
+        return "github.com".equals(lower)
+            || "objects.githubusercontent.com".equals(lower)
+            || "release-assets.githubusercontent.com".equals(lower)
+            || lower.endsWith(".githubusercontent.com");
+    }
+
+    private boolean isValidInitialApkUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.trim().isEmpty()) return false;
+        try {
+            URL parsed = new URL(rawUrl.trim());
+            if (!"https".equalsIgnoreCase(parsed.getProtocol())) return false;
+            String host = parsed.getHost() == null ? "" : parsed.getHost().toLowerCase(Locale.US);
+            String path = parsed.getPath() == null ? "" : parsed.getPath().toLowerCase(Locale.US);
+            return "github.com".equals(host)
+                && path.startsWith("/bobbyj1978/mrtfag-alerts/releases/download/")
+                && path.endsWith(".apk");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void downloadAndInstallUpdate(PluginCall call) {
+        String apkUrl = call.getString("apkUrl", "");
+        if (!isValidInitialApkUrl(apkUrl)) {
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("error", "آدرس فایل APK متعلق به مخزن رسمی GitHub نیست.");
+            call.resolve(ret);
+            return;
+        }
+
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                && !ctx.getPackageManager().canRequestPackageInstalls()) {
+            try {
+                Intent permIntent = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES);
+                permIntent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                permIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(permIntent);
+            } catch (Exception ignored) {
+            }
+            JSObject ret = new JSObject();
+            ret.put("ok", false);
+            ret.put("needsInstallPermission", true);
+            ret.put("error", "ابتدا مجوز نصب برنامه از این منبع را فعال کنید و دوباره دکمه بروزرسانی را بزنید.");
+            call.resolve(ret);
+            return;
+        }
+
+        new Thread(() -> {
+            File outFile = null;
+            HttpURLConnection conn = null;
+            try {
+                File updatesDir = new File(ctx.getCacheDir(), "updates");
+                if (!updatesDir.exists()) {
+                    updatesDir.mkdirs();
+                }
+                outFile = new File(updatesDir, "MrTFAG-Alerts-update.apk");
+                String canonicalDir = updatesDir.getCanonicalPath() + File.separator;
+                if (!outFile.getCanonicalPath().startsWith(canonicalDir)) {
+                    throw new SecurityException("Invalid cache output path");
+                }
+                if (outFile.exists()) {
+                    outFile.delete();
+                }
+
+                String currentUrl = apkUrl.trim();
+                for (int hop = 0; hop < 6; hop++) {
+                    URL url = new URL(currentUrl);
+                    if (!"https".equalsIgnoreCase(url.getProtocol()) || !isAllowedGitHubHost(url.getHost())) {
+                        throw new SecurityException("Redirected to untrusted host");
+                    }
+                    conn = (HttpURLConnection) url.openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(45000);
+                    conn.setRequestProperty("User-Agent", "MrTFAG-Alerts-Updater");
+                    int code = conn.getResponseCode();
+                    if (code == HttpURLConnection.HTTP_MOVED_PERM
+                            || code == HttpURLConnection.HTTP_MOVED_TEMP
+                            || code == HttpURLConnection.HTTP_SEE_OTHER
+                            || code == 307
+                            || code == 308) {
+                        String location = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        conn = null;
+                        if (location == null || location.isEmpty()) {
+                            throw new IllegalStateException("Empty redirect location");
+                        }
+                        URL next = new URL(url, location);
+                        currentUrl = next.toString();
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new IllegalStateException("HTTP " + code);
+                    }
+                    break;
+                }
+
+                if (conn == null) {
+                    throw new IllegalStateException("Too many redirects");
+                }
+
+                long maxBytes = 120L * 1024L * 1024L;
+                long contentLen = conn.getContentLengthLong();
+                if (contentLen > maxBytes) {
+                    throw new IllegalStateException("APK exceeds maximum size limit");
+                }
+
+                byte[] header = new byte[4];
+                int headerLen = 0;
+                long totalBytes = 0L;
+                try (InputStream in = conn.getInputStream();
+                     FileOutputStream out = new FileOutputStream(outFile)) {
+                    byte[] buf = new byte[16384];
+                    int read;
+                    while ((read = in.read(buf)) != -1) {
+                        if (headerLen < 4) {
+                            int copy = Math.min(4 - headerLen, read);
+                            System.arraycopy(buf, 0, header, headerLen, copy);
+                            headerLen += copy;
+                        }
+                        totalBytes += read;
+                        if (totalBytes > maxBytes) {
+                            throw new IllegalStateException("APK exceeds maximum size limit");
+                        }
+                        out.write(buf, 0, read);
+                    }
+                    out.flush();
+                }
+
+                if (totalBytes < 100000L || headerLen < 2 || header[0] != 'P' || header[1] != 'K') {
+                    throw new IllegalStateException("فایل دریافتی یک APK معتبر نیست.");
+                }
+
+                final File readyApk = outFile;
+                mainHandler.post(() -> {
+                    try {
+                        Uri apkUri = FileProvider.getUriForFile(
+                            ctx,
+                            ctx.getPackageName() + ".updateprovider",
+                            readyApk
+                        );
+                        Intent installIntent = new Intent(Intent.ACTION_VIEW);
+                        installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                        installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        ctx.startActivity(installIntent);
+
+                        JSObject ret = new JSObject();
+                        ret.put("ok", true);
+                        call.resolve(ret);
+                    } catch (Exception e) {
+                        JSObject ret = new JSObject();
+                        ret.put("ok", false);
+                        ret.put("error", "خطا در اجرای نصب‌کننده اندروید: " + e.getMessage());
+                        call.resolve(ret);
+                    }
+                });
+            } catch (Exception e) {
+                if (outFile != null && outFile.exists()) {
+                    outFile.delete();
+                }
+                mainHandler.post(() -> {
+                    JSObject ret = new JSObject();
+                    ret.put("ok", false);
+                    ret.put("error", "خطا در دانلود فایل آپدیت: " + e.getMessage());
+                    call.resolve(ret);
+                });
+            } finally {
+                if (conn != null) {
+                    conn.disconnect();
+                }
+            }
+        }).start();
     }
 
     private boolean hasNotificationPermission() {
