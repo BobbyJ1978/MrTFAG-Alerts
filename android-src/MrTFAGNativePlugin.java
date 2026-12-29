@@ -255,7 +255,10 @@ public class MrTFAGNativePlugin extends Plugin {
             } catch (Exception ignored) {
             }
         }
-        int channelImportance = MrTFAGAlarmStore.getChannelImportance(ctx, soundId, true);
+        final int finalMusicVol = musicVol;
+        final int finalAlarmVol = alarmVol;
+        final int finalRingVol = ringVol;
+        final int channelImportance = MrTFAGAlarmStore.getChannelImportance(ctx, soundId, true);
 
         mainHandler.postDelayed(() -> {
             JSObject ret = new JSObject();
@@ -267,9 +270,9 @@ public class MrTFAGNativePlugin extends Plugin {
             ret.put("notificationGranted", MrTFAGAlarmStore.hasNotificationPermission(ctx));
             ret.put("fullScreenIntentAllowed", MrTFAGAlarmStore.canUseFullScreenIntent(ctx));
             ret.put("channelImportance", channelImportance);
-            ret.put("musicVol", musicVol);
-            ret.put("alarmVol", alarmVol);
-            ret.put("ringVol", ringVol);
+            ret.put("musicVol", finalMusicVol);
+            ret.put("alarmVol", finalAlarmVol);
+            ret.put("ringVol", finalRingVol);
             ret.put("audioMethod", MrTFAGAlarmPlayer.getLastMethod());
             if (!MrTFAGAlarmPlayer.getLastError().isEmpty()) {
                 ret.put("audioError", MrTFAGAlarmPlayer.getLastError());
