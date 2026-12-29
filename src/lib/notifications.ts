@@ -41,13 +41,15 @@ export async function showSystemNotification(
   tag = 'nabdarz-alert'
 ): Promise<boolean> {
   if (isCapacitorNative()) {
-    return fireNativeAlarmNotification({
+    const res = await fireNativeAlarmNotification({
       title,
       body,
       tag,
       playAlarmSound: false,
       vibrate: false,
+      openFullScreen: false,
     });
+    return Boolean(res.ok && res.posted !== false);
   }
   if (typeof window === 'undefined' || !('Notification' in window)) return false;
   if (Notification.permission !== 'granted') return false;

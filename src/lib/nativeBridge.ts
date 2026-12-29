@@ -5,6 +5,9 @@ export interface NativeAndroidStatus {
   serviceRunning: boolean;
   ignoringBatteryOptimizations: boolean;
   notificationPermissionGranted: boolean;
+  fullScreenIntentAllowed?: boolean;
+  lastNativeCycleAt?: number;
+  lastNativeError?: string;
   androidSdk: number;
 }
 
@@ -28,29 +31,77 @@ export interface NativeBackupExportResult {
   error?: string;
 }
 
+export interface NativeAlarmFireResult {
+  ok: boolean;
+  posted?: boolean;
+  notificationGranted?: boolean;
+  fullScreenIntentAllowed?: boolean;
+  postError?: string;
+  audioMethod?: string;
+  audioError?: string;
+  pluginError?: string;
+}
+
 export interface NativeTestAlarmResult {
   ok: boolean;
   posted?: boolean;
   postError?: string;
   notificationGranted?: boolean;
+  fullScreenIntentAllowed?: boolean;
   channelImportance?: number;
   musicVol?: number;
   alarmVol?: number;
+  ringVol?: number;
+  audioMethod?: string;
+  audioError?: string;
+  pluginError?: string;
+}
+
+export interface NativeQueuedEvent {
+  kind: 'alert' | 'snooze';
+  id?: string;
+  alarmId: string;
+  exchangeName?: string;
+  symbol?: string;
+  displaySymbol?: string;
+  type?: 'price' | 'percent' | 'trendline' | 'indicator' | 'volume' | 'combo';
+  price?: number;
+  message?: string;
+  note?: string;
+  snoozedUntil?: number;
+  timestamp: number;
+  source?: 'client' | 'server';
 }
 
 interface MrTFAGNativePlugin {
-  startMonitorService(options: { intervalSec: number; activeCount: number }): Promise<{ running: boolean }>;
+  syncMonitorConfig(options: {
+    configJson: string;
+    shouldRun: boolean;
+    intervalSec: number;
+    activeCount: number;
+  }): Promise<{ ok: boolean; running: boolean; error?: string }>;
+  pullNativeEvents(): Promise<{ ok: boolean; eventsJson: string }>;
+  startMonitorService(options: { intervalSec: number; activeCount: number }): Promise<{ running: boolean; error?: string }>;
   stopMonitorService(): Promise<{ running: boolean }>;
   fireAlarmNotification(options: {
+    alarmId?: string;
     title: string;
     body: string;
+    exchangeName?: string;
+    displaySymbol?: string;
+    note?: string;
     tag: string;
     soundId?: string;
     vibrate?: boolean;
     playAlarmSound?: boolean;
-  }): Promise<{ ok: boolean; posted?: boolean; notificationGranted?: boolean; postError?: string }>;
-  testAlarmSound(options: { soundId?: string; vibrate?: boolean }): Promise<NativeTestAlarmResult>;
-  previewSound(options: { soundId?: string }): Promise<{ ok: boolean }>;
+    openFullScreen?: boolean;
+  }): Promise<NativeAlarmFireResult>;
+  testAlarmSound(options: {
+    soundId?: string;
+    vibrate?: boolean;
+    openFullScreen?: boolean;
+  }): Promise<NativeTestAlarmResult>;
+  previewSound(options: { soundId?: string }): Promise<{ ok: boolean; audioMethod?: string }>;
   stopAlarmSound(): Promise<{ ok: boolean }>;
   exportBackupJson(options: { filename: string; json: string }): Promise<NativeBackupExportResult>;
   getNativeStatus(): Promise<NativeAndroidStatus>;
@@ -58,9 +109,10 @@ interface MrTFAGNativePlugin {
   downloadAndInstallUpdate(options: { apkUrl: string }): Promise<NativeUpdateInstallResult>;
   requestNotificationPermission(): Promise<{ granted: boolean; needsSettings?: boolean }>;
   openNotificationSettings(): Promise<{ opened: boolean }>;
+  openFullScreenIntentSettings(): Promise<{ opened: boolean }>;
   requestBatteryOptimizationExemption(): Promise<{ opened: boolean }>;
   addListener(
-    eventName: 'backgroundTick',
+    eventName: 'backgroundTick' | 'nativeAlarmEvent',
     listenerFunc: (data: { timestamp: number }) => void
   ): Promise<PluginListenerHandle>;
 }
@@ -316,39 +368,104 @@ export async function stopNativeMonitorService(): Promise<boolean> {
   }
 }
 
+export async function syncNativeMonitorConfig(payload: {
+  enabled: boolean;
+  intervalSec: number;
+  alarms: unknown[];
+  exchanges: unknown[];
+  soundEnabled: boolean;
+  soundId: AlertSoundId;
+  vibrationEnabled: boolean;
+  notificationsEnabled: boolean;
+  telegram: { enabled: boolean; botToken: string; chatId: string };
+  bale: { enabled: boolean; botToken: string; chatId: string };
+  rubika: { enabled: boolean; botToken: string; chatId: string };
+}): Promise<{ ok: boolean; running: boolean; error?: string }> {
+  if (!isCapacitorNative()) return { ok: false, running: false };
+  const activeCount = payload.alarms.filter(
+    (a) => Boolean((a as { enabled?: boolean } | null)?.enabled)
+  ).length;
+  const intervalSec = Math.max(10, Math.min(300, Math.round(payload.intervalSec || 15)));
+  const shouldRun = Boolean(payload.enabled && activeCount > 0);
+  try {
+    return await MrTFAGNative.syncMonitorConfig({
+      configJson: JSON.stringify({ ...payload, intervalSec }),
+      shouldRun,
+      intervalSec,
+      activeCount,
+    });
+  } catch (err) {
+    return {
+      ok: false,
+      running: false,
+      error: err instanceof Error ? err.message : 'syncMonitorConfig failed',
+    };
+  }
+}
+
+export async function pullNativeAlarmEvents(): Promise<NativeQueuedEvent[]> {
+  if (!isCapacitorNative()) return [];
+  try {
+    const res = await MrTFAGNative.pullNativeEvents();
+    if (!res?.ok || !res.eventsJson) return [];
+    const parsed = JSON.parse(res.eventsJson);
+    return Array.isArray(parsed) ? (parsed as NativeQueuedEvent[]) : [];
+  } catch {
+    return [];
+  }
+}
+
 export async function fireNativeAlarmNotification(payload: {
+  alarmId?: string;
   title: string;
   body: string;
+  exchangeName?: string;
+  displaySymbol?: string;
+  note?: string;
   tag: string;
   soundId?: AlertSoundId;
   vibrate?: boolean;
   playAlarmSound?: boolean;
-}): Promise<boolean> {
-  if (!isCapacitorNative()) return false;
+  openFullScreen?: boolean;
+}): Promise<NativeAlarmFireResult> {
+  if (!isCapacitorNative()) return { ok: false };
   try {
-    const res = await MrTFAGNative.fireAlarmNotification({
+    return await MrTFAGNative.fireAlarmNotification({
+      alarmId: payload.alarmId ?? '',
       title: payload.title,
       body: payload.body,
+      exchangeName: payload.exchangeName ?? '',
+      displaySymbol: payload.displaySymbol ?? '',
+      note: payload.note ?? '',
       tag: payload.tag,
       soundId: payload.soundId ?? 'chime',
       vibrate: payload.vibrate ?? true,
       playAlarmSound: payload.playAlarmSound ?? true,
+      openFullScreen: payload.openFullScreen ?? true,
     });
-    return Boolean(res?.ok);
-  } catch {
-    return false;
+  } catch (err) {
+    return {
+      ok: false,
+      posted: false,
+      pluginError: err instanceof Error ? err.message : 'MrTFAGNative plugin unavailable',
+    };
   }
 }
 
 export async function testNativeAlarmSound(
   soundId: AlertSoundId,
-  vibrate: boolean
+  vibrate: boolean,
+  openFullScreen = false
 ): Promise<NativeTestAlarmResult> {
   if (!isCapacitorNative()) return { ok: false };
   try {
-    return await MrTFAGNative.testAlarmSound({ soundId, vibrate });
-  } catch {
-    return { ok: false };
+    return await MrTFAGNative.testAlarmSound({ soundId, vibrate, openFullScreen });
+  } catch (err) {
+    return {
+      ok: false,
+      posted: false,
+      pluginError: err instanceof Error ? err.message : 'MrTFAGNative plugin unavailable',
+    };
   }
 }
 
@@ -399,6 +516,16 @@ export async function openNativeNotificationSettings(): Promise<boolean> {
   }
 }
 
+export async function openNativeFullScreenIntentSettings(): Promise<boolean> {
+  if (!isCapacitorNative()) return false;
+  try {
+    const res = await MrTFAGNative.openFullScreenIntentSettings();
+    return Boolean(res?.opened);
+  } catch {
+    return false;
+  }
+}
+
 export async function requestBatteryOptimizationExemption(): Promise<boolean> {
   if (!isCapacitorNative()) return false;
   try {
@@ -416,6 +543,22 @@ export async function subscribeNativeBackgroundTicks(
   try {
     const handle = await MrTFAGNative.addListener('backgroundTick', (data) => {
       onTick(data?.timestamp || Date.now());
+    });
+    return () => {
+      handle.remove().catch(() => undefined);
+    };
+  } catch {
+    return () => undefined;
+  }
+}
+
+export async function subscribeNativeAlarmEvents(
+  onEvent: (timestamp: number) => void
+): Promise<() => void> {
+  if (!isCapacitorNative()) return () => undefined;
+  try {
+    const handle = await MrTFAGNative.addListener('nativeAlarmEvent', (data) => {
+      onEvent(data?.timestamp || Date.now());
     });
     return () => {
       handle.remove().catch(() => undefined);

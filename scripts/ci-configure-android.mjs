@@ -14,7 +14,7 @@ if (!fs.existsSync(manifestPath)) {
   process.exit(1);
 }
 
-// 0. Sync versionCode & versionName into app/build.gradle
+// 0. Sync versionCode & versionName into app/build.gradle and ensure WAV alarm files stay uncompressed
 if (fs.existsSync(buildGradlePath)) {
   let gradle = fs.readFileSync(buildGradlePath, 'utf8');
   const vCode = Math.max(1, Number.parseInt(process.env.APP_VERSION_CODE || '1', 10) || 1);
@@ -22,10 +22,24 @@ if (fs.existsSync(buildGradlePath)) {
   gradle = gradle
     .replace(/versionCode\s+\d+/, `versionCode ${vCode}`)
     .replace(/versionName\s+"[^"]*"/, `versionName "${vName}"`);
+
+  if (!gradle.includes("noCompress 'wav'") && !gradle.includes('noCompress "wav"')) {
+    if (gradle.includes('androidResources {')) {
+      gradle = gradle.replace(
+        'androidResources {',
+        "androidResources {\n        noCompress 'wav'"
+      );
+    } else if (gradle.includes('android {')) {
+      gradle = gradle.replace(
+        'android {',
+        "android {\n    androidResources {\n        noCompress 'wav'\n    }"
+      );
+    }
+  }
   fs.writeFileSync(buildGradlePath, gradle, 'utf8');
 }
 
-// 1. Network security config & FileProvider paths for APK self-updates
+// 1. Network security config & FileProvider paths for APK self-updates and backup exports
 const xmlDir = path.join(resDir, 'xml');
 fs.mkdirSync(xmlDir, { recursive: true });
 const netSecXml = `<?xml version="1.0" encoding="utf-8"?>
@@ -48,7 +62,7 @@ const updatePathsXml = `<?xml version="1.0" encoding="utf-8"?>
 `;
 fs.writeFileSync(path.join(xmlDir, 'mrtfag_update_paths.xml'), updatePathsXml, 'utf8');
 
-// 2. Patch AndroidManifest.xml with permissions, networkSecurityConfig, ForegroundService, and update FileProvider
+// 2. Patch AndroidManifest.xml with permissions, networkSecurityConfig, ForegroundService, AlarmAlertActivity, receivers, and update FileProvider
 let manifest = fs.readFileSync(manifestPath, 'utf8');
 
 if (!manifest.includes('android:networkSecurityConfig')) {
@@ -62,9 +76,12 @@ const requiredPermissions = [
   'android.permission.INTERNET',
   'android.permission.WAKE_LOCK',
   'android.permission.FOREGROUND_SERVICE',
+  'android.permission.FOREGROUND_SERVICE_SPECIAL_USE',
   'android.permission.FOREGROUND_SERVICE_DATA_SYNC',
   'android.permission.POST_NOTIFICATIONS',
   'android.permission.VIBRATE',
+  'android.permission.USE_FULL_SCREEN_INTENT',
+  'android.permission.RECEIVE_BOOT_COMPLETED',
   'android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS',
   'android.permission.REQUEST_INSTALL_PACKAGES',
 ];
@@ -83,9 +100,51 @@ if (!manifest.includes('MrTFAGForegroundService')) {
             android:name=".MrTFAGForegroundService"
             android:enabled="true"
             android:exported="false"
-            android:foregroundServiceType="dataSync" />
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-enabled real-time cryptocurrency price alarm monitoring and urgent alert ringing." />
+        </service>
     </application>`;
   manifest = manifest.replace('</application>', serviceDecl);
+}
+
+if (!manifest.includes('AlarmAlertActivity')) {
+  const activityDecl = `        <activity
+            android:name=".AlarmAlertActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:showOnLockScreen="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar" />
+    </application>`;
+  manifest = manifest.replace('</application>', activityDecl);
+}
+
+if (!manifest.includes('MrTFAGAlarmActionReceiver')) {
+  const actionRecvDecl = `        <receiver
+            android:name=".MrTFAGAlarmActionReceiver"
+            android:enabled="true"
+            android:exported="false" />
+    </application>`;
+  manifest = manifest.replace('</application>', actionRecvDecl);
+}
+
+if (!manifest.includes('MrTFAGBootReceiver')) {
+  const bootRecvDecl = `        <receiver
+            android:name=".MrTFAGBootReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+    </application>`;
+  manifest = manifest.replace('</application>', bootRecvDecl);
 }
 
 if (!manifest.includes('.updateprovider')) {
@@ -104,16 +163,25 @@ if (!manifest.includes('.updateprovider')) {
 
 fs.writeFileSync(manifestPath, manifest, 'utf8');
 
-// 3. Install native Java sources (ForegroundService, Native Plugin, MainActivity)
+// 3. Install native Java sources
 fs.mkdirSync(javaPkgDir, { recursive: true });
 for (const fileName of [
   'MainActivity.java',
+  'MrTFAGAlarmPlayer.java',
+  'MrTFAGAlarmStore.java',
+  'MrTFAGAlarmActionReceiver.java',
+  'MrTFAGBootReceiver.java',
+  'AlarmAlertActivity.java',
+  'MrTFAGNativeMonitorEngine.java',
   'MrTFAGForegroundService.java',
   'MrTFAGNativePlugin.java',
 ]) {
   const srcPath = path.join(templateDir, fileName);
   if (fs.existsSync(srcPath)) {
     fs.copyFileSync(srcPath, path.join(javaPkgDir, fileName));
+  } else {
+    console.error(`Missing native source file: ${srcPath}`);
+    process.exit(1);
   }
 }
 

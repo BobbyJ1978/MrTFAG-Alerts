@@ -47,16 +47,21 @@ public class MrTFAGForegroundService extends Service {
             wakeLock.setReferenceCounted(false);
         }
         createServiceChannel();
+        MrTFAGAlarmStore.ensureAllAlarmChannels(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        int nextInterval = currentIntervalSec;
-        int nextCount = currentActiveCount;
+        int nextInterval = MrTFAGAlarmStore.getConfiguredIntervalSec(this);
+        int nextCount = MrTFAGAlarmStore.countEnabledAlarms(this);
 
         if (intent != null) {
-            nextInterval = Math.max(10, Math.min(300, intent.getIntExtra(EXTRA_INTERVAL_SEC, 15)));
-            nextCount = Math.max(0, intent.getIntExtra(EXTRA_ACTIVE_COUNT, 1));
+            if (intent.hasExtra(EXTRA_INTERVAL_SEC)) {
+                nextInterval = Math.max(10, Math.min(300, intent.getIntExtra(EXTRA_INTERVAL_SEC, nextInterval)));
+            }
+            if (intent.hasExtra(EXTRA_ACTIVE_COUNT)) {
+                nextCount = Math.max(0, intent.getIntExtra(EXTRA_ACTIVE_COUNT, nextCount));
+            }
         }
 
         boolean intervalChanged = nextInterval != currentIntervalSec || scheduler == null;
@@ -76,8 +81,10 @@ public class MrTFAGForegroundService extends Service {
     }
 
     private void startForegroundCompat(Notification notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MANIFEST);
         } else {
             startForeground(NOTIFICATION_ID, notification);
         }
@@ -101,11 +108,14 @@ public class MrTFAGForegroundService extends Service {
         scheduler.scheduleWithFixedDelay(
             () -> {
                 acquirePartialWakeLock();
+                // 1. Run real native Java exchange polling & alarm alerting (works even when screen is locked or WebView is dead)
+                MrTFAGNativeMonitorEngine.runCycle(this);
+                // 2. Also nudge WebView if alive so indicator/volume/combo/candleClose alarms keep running
                 if (mainHandler != null) {
                     mainHandler.post(MrTFAGNativePlugin::dispatchBackgroundTick);
                 }
             },
-            intervalSec,
+            2,
             intervalSec,
             TimeUnit.SECONDS
         );
@@ -137,7 +147,7 @@ public class MrTFAGForegroundService extends Service {
         PendingIntent pendingIntent = PendingIntent.getActivity(this, 0, openIntent, piFlags);
 
         String subtitle = activeCount > 0
-            ? "پایش زنده فعال روی گوشی (" + activeCount + " آلارم)"
+            ? "پایش زنده مستقل فعال (" + activeCount + " آلارم)"
             : "آماده پایش زنده بازار";
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)

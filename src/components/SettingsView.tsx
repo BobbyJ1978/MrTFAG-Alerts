@@ -42,6 +42,7 @@ import {
   exportNativeBackupJson,
   getNativeAndroidStatus,
   isCapacitorNative,
+  openNativeFullScreenIntentSettings,
   openNativeNotificationSettings,
   requestBatteryOptimizationExemption,
   requestNativeNotificationPermission,
@@ -149,9 +150,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     alarms.length,
   ]);
 
-  const showTempMsg = (msg: string) => {
+  const showTempMsg = (msg: string, durationMs = 7500) => {
     setFeedback(msg);
-    setTimeout(() => setFeedback(null), 4000);
+    setTimeout(() => setFeedback((prev) => (prev === msg ? null : prev)), durationMs);
   };
 
   const handleRequestNotif = async () => {
@@ -254,35 +255,56 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const runNativeAlarmTest = async (openFullScreen: boolean) => {
+    const status = await getNativeAndroidStatus();
+    if (status && !status.notificationPermissionGranted) {
+      await requestNativeNotificationPermission();
+      refreshNativeStatus();
+    }
+    const res = await testNativeAlarmSound(settings.soundId, settings.vibrationEnabled, openFullScreen);
+    refreshNativeStatus();
+
+    if (res.pluginError) {
+      showTempMsg(`خطای ارتباط با ماژول اندروید: ${res.pluginError}`, 12000);
+      return;
+    }
+    if (res.notificationGranted === false) {
+      showTempMsg('مجوز اعلان برنامه در گوشی خاموش است — صفحه تنظیمات اعلان باز می‌شود تا آن را روشن کنید.', 10000);
+      await openNativeNotificationSettings();
+      return;
+    }
+    if (typeof res.channelImportance === 'number' && res.channelImportance === 0) {
+      showTempMsg('کانال اعلان برنامه در گوشی مسدود شده است — در صفحه بازشده آن را فعال کنید.', 10000);
+      await openNativeNotificationSettings();
+      return;
+    }
+    if (res.posted === false) {
+      showTempMsg(res.postError || 'ارسال اعلان در نوار بالای گوشی انجام نشد.', 10000);
+      return;
+    }
+    if (res.musicVol === 0 && res.alarmVol === 0 && (res.ringVol ?? 0) === 0) {
+      showTempMsg('اعلان ارسال شد، ولی تمام صداهای گوشی (آلارم/مدیا/زنگ) روی صفر است — لطفاً صدا را زیاد کنید.', 10000);
+      return;
+    }
+    if (res.audioError) {
+      showTempMsg(`اعلان ارسال شد (روش پخش: ${res.audioMethod || '—'} · خطا: ${res.audioError})`, 12000);
+      return;
+    }
+    if (openFullScreen && res.fullScreenIntentAllowed === false) {
+      showTempMsg('پنجره آلارم باز شد؛ برای باز شدن روی صفحه قفل در اندروید ۱۴+ مجوز Full-screen alarm را روشن کنید.', 10000);
+      return;
+    }
+    showTempMsg(
+      openFullScreen
+        ? `پنجره آلارم تمام‌صفحه و زنگ (${res.audioMethod || 'wav'}) اجرا شد.`
+        : `تست زنگ، لرزش و اعلان نوار بالا اجرا شد (صدا: ${res.audioMethod || 'wav'} · آلارم: ${res.alarmVol ?? '—'} · مدیا: ${res.musicVol ?? '—'}).`,
+      10000
+    );
+  };
+
   const handleTestAlert = async () => {
     if (isNativeApk) {
-      const status = await getNativeAndroidStatus();
-      if (status && !status.notificationPermissionGranted) {
-        await requestNativeNotificationPermission();
-        refreshNativeStatus();
-      }
-      const res = await testNativeAlarmSound(settings.soundId, settings.vibrationEnabled);
-      refreshNativeStatus();
-
-      if (res.notificationGranted === false) {
-        showTempMsg('مجوز اعلان برنامه در گوشی خاموش است — صفحه تنظیمات اعلان باز می‌شود تا آن را روشن کنید.');
-        await openNativeNotificationSettings();
-        return;
-      }
-      if (typeof res.channelImportance === 'number' && res.channelImportance === 0) {
-        showTempMsg('کانال اعلان برنامه در گوشی مسدود شده است — در صفحه بازشده آن را فعال کنید.');
-        await openNativeNotificationSettings();
-        return;
-      }
-      if (res.posted === false) {
-        showTempMsg(res.postError || 'ارسال اعلان در نوار بالای گوشی انجام نشد.');
-        return;
-      }
-      if (res.musicVol === 0 && res.alarmVol === 0) {
-        showTempMsg('اعلان نوار بالا ارسال شد، ولی صدای مدیا و آلارم گوشی روی صفر است — لطفاً صدای گوشی را زیاد کنید.');
-        return;
-      }
-      showTempMsg('تست صدای زنگ، لرزش و پنجره اعلان در نوار بالای گوشی اجرا شد.');
+      await runNativeAlarmTest(false);
       return;
     }
     if (settings.soundEnabled) playAlertSound(settings.soundId);
@@ -294,6 +316,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       );
     }
     showTempMsg('تست هشدار صوتی و اعلان اجرا شد.');
+  };
+
+  const handleOpenFullScreenPerm = async () => {
+    await openNativeFullScreenIntentSettings();
+    showTempMsg('در صفحه بازشده گزینه Allow full-screen alarms / نمایش روی صفحه قفل را فعال کنید.', 9000);
+    setTimeout(refreshNativeStatus, 1500);
   };
 
   const handleRequestNativePerms = async () => {
@@ -490,18 +518,30 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </div>
 
           {nativeStatus && (
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600 dark:text-slate-300">
-              <span>
-                سرویس قفل صفحه: {nativeStatus.serviceRunning ? 'فعال در پس‌زمینه' : 'در انتظار آلارم فعال'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                مجوز اعلان: {nativeStatus.notificationPermissionGranted ? 'تایید شده' : 'نیاز به تایید'}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span>
-                محدودیت باتری: {nativeStatus.ignoringBatteryOptimizations ? 'خاموش (عالی)' : 'روشن (توصیه به خاموش کردن)'}
-              </span>
+            <div className="space-y-1.5 text-xs text-slate-600 dark:text-slate-300">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span>
+                  سرویس قفل صفحه: {nativeStatus.serviceRunning ? 'فعال در پس‌زمینه' : 'در انتظار آلارم فعال'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  مجوز اعلان: {nativeStatus.notificationPermissionGranted ? 'تایید شده' : 'نیاز به تایید'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  هشدار تمام‌صفحه: {nativeStatus.fullScreenIntentAllowed === false ? 'خاموش (مهم)' : 'فعال'}
+                </span>
+                <span aria-hidden="true">·</span>
+                <span>
+                  محدودیت باتری: {nativeStatus.ignoringBatteryOptimizations ? 'خاموش (عالی)' : 'روشن'}
+                </span>
+              </div>
+              {nativeStatus.lastNativeCycleAt ? (
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  آخرین پایش پس‌زمینه: {formatTimeAgo(nativeStatus.lastNativeCycleAt, settings.persianDigits)}
+                  {nativeStatus.lastNativeError ? ` · خطا: ${nativeStatus.lastNativeError}` : ''}
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -514,6 +554,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               >
                 <BellRing className="h-3.5 w-3.5" />
                 فعال‌سازی مجوز اعلان اندروید
+              </button>
+            )}
+            {nativeStatus && nativeStatus.fullScreenIntentAllowed === false && (
+              <button
+                type="button"
+                onClick={handleOpenFullScreenPerm}
+                className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-blue-600 px-4 text-xs font-medium text-white hover:bg-blue-500 cursor-pointer"
+              >
+                <Smartphone className="h-3.5 w-3.5" />
+                اجازه باز شدن آلارم روی صفحه قفل
               </button>
             )}
             {nativeStatus && !nativeStatus.ignoringBatteryOptimizations && (
@@ -532,7 +582,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 px-4 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
             >
               <Volume2 className="h-3.5 w-3.5" />
-              تست زنگ آلارم و اعلان صفحه قفل
+              تست زنگ و اعلان نوار بالا
+            </button>
+            <button
+              type="button"
+              onClick={() => runNativeAlarmTest(true)}
+              className="inline-flex min-h-[42px] items-center gap-1.5 rounded-xl bg-emerald-600 px-4 text-xs font-medium text-white hover:bg-emerald-500 cursor-pointer"
+            >
+              <BellRing className="h-3.5 w-3.5" />
+              تست پنجره آلارم تمام‌صفحه
             </button>
           </div>
         </section>

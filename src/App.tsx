@@ -20,14 +20,15 @@ import {
   fireNativeAlarmNotification,
   getNativeAndroidStatus,
   isCapacitorNative,
+  pullNativeAlarmEvents,
   requestNativeNotificationPermission,
   sendBaleNative,
   sendRubikaNative,
   sendTelegramNative,
-  startNativeMonitorService,
   stopNativeAlarmSound,
-  stopNativeMonitorService,
+  subscribeNativeAlarmEvents,
   subscribeNativeBackgroundTicks,
+  syncNativeMonitorConfig,
 } from './lib/nativeBridge.ts';
 import { showSystemNotification } from './lib/notifications.ts';
 import {
@@ -92,16 +93,25 @@ export default function App() {
   useEffect(() => saveHistory(history), [history]);
   useEffect(() => saveSettings(settings), [settings]);
 
-  // Sync alarms & alert channels to 24/7 server monitor (web/Termux) or Android ForegroundService (APK)
+  // Sync alarms & alert channels to 24/7 server monitor (web/Termux) or native Android ForegroundService (APK)
   useEffect(() => {
     if (isCapacitorNative()) {
-      const activeCount = alarms.filter((a) => a.enabled).length;
-      if (settings.nativeForegroundEnabled && activeCount > 0) {
-        startNativeMonitorService(settings.pollIntervalSec, activeCount).catch(() => undefined);
-      } else {
-        stopNativeMonitorService().catch(() => undefined);
-      }
-      return;
+      const timer = window.setTimeout(() => {
+        syncNativeMonitorConfig({
+          enabled: settings.nativeForegroundEnabled,
+          intervalSec: settings.pollIntervalSec,
+          alarms,
+          exchanges,
+          soundEnabled: settings.soundEnabled,
+          soundId: settings.soundId,
+          vibrationEnabled: settings.vibrationEnabled,
+          notificationsEnabled: settings.notificationsEnabled,
+          telegram: settings.telegram,
+          bale: settings.bale,
+          rubika: settings.rubika,
+        }).catch(() => undefined);
+      }, 300);
+      return () => clearTimeout(timer);
     }
 
     const timer = window.setTimeout(() => {
@@ -122,14 +132,105 @@ export default function App() {
     settings.serverMonitorEnabled,
     settings.nativeForegroundEnabled,
     settings.pollIntervalSec,
+    settings.soundEnabled,
+    settings.soundId,
+    settings.vibrationEnabled,
+    settings.notificationsEnabled,
     settings.termuxNativeEnabled,
     settings.telegram,
     settings.bale,
     settings.rubika,
   ]);
 
-  // Pull any events triggered by server monitor while tab was closed/backgrounded
+  // Pull any events triggered by server monitor or native Android background service
   const reconcileServerEvents = useCallback(async () => {
+    if (isCapacitorNative()) {
+      try {
+        const queued = await pullNativeAlarmEvents();
+        if (queued.length === 0) return;
+
+        const alerts: AlertEvent[] = [];
+        const snoozes: Array<{ alarmId: string; snoozedUntil: number; timestamp: number }> = [];
+        for (const item of queued) {
+          if (item.kind === 'snooze' && item.snoozedUntil) {
+            snoozes.push({
+              alarmId: item.alarmId,
+              snoozedUntil: item.snoozedUntil,
+              timestamp: item.timestamp,
+            });
+          } else if (item.kind === 'alert') {
+            alerts.push({
+              id: item.id || `nat_${item.timestamp}_${item.alarmId}`,
+              alarmId: item.alarmId,
+              exchangeName: item.exchangeName || '',
+              symbol: item.symbol || '',
+              displaySymbol: item.displaySymbol || item.symbol || '',
+              type: item.type || 'price',
+              price: item.price ?? 0,
+              message: item.message || 'هشدار قیمت فعال شد',
+              note: item.note,
+              timestamp: item.timestamp,
+              source: 'server',
+            });
+          }
+        }
+
+        if (alerts.length > 0) {
+          setHistory((prev) => {
+            const existingIds = new Set(prev.map((e) => e.id));
+            const fresh = alerts.filter((e) => !existingIds.has(e.id));
+            return fresh.length > 0 ? [...fresh, ...prev].slice(0, 100) : prev;
+          });
+        }
+
+        if (alerts.length > 0 || snoozes.length > 0) {
+          setAlarms((prev) => {
+            const latestAlert = new Map<string, AlertEvent>();
+            for (const ev of alerts) {
+              const ex = latestAlert.get(ev.alarmId);
+              if (!ex || ev.timestamp > ex.timestamp) latestAlert.set(ev.alarmId, ev);
+            }
+            const latestSnooze = new Map<string, { snoozedUntil: number; timestamp: number }>();
+            for (const sn of snoozes) {
+              const ex = latestSnooze.get(sn.alarmId);
+              if (!ex || sn.timestamp > ex.timestamp) latestSnooze.set(sn.alarmId, sn);
+            }
+            let changed = false;
+            const next = prev.map((alarm) => {
+              let updated = alarm;
+              const ev = latestAlert.get(alarm.id);
+              if (ev && (!updated.triggeredAt || ev.timestamp > updated.triggeredAt)) {
+                changed = true;
+                updated = {
+                  ...updated,
+                  triggered: true,
+                  triggeredAt: ev.timestamp,
+                  triggeredPrice: ev.price,
+                  triggeredMessage: ev.message,
+                  enabled: updated.repeat ? updated.enabled : false,
+                  updatedAt: Math.max(updated.updatedAt, ev.timestamp),
+                };
+              }
+              const sn = latestSnooze.get(alarm.id);
+              if (sn && sn.timestamp >= updated.updatedAt) {
+                changed = true;
+                updated = {
+                  ...updated,
+                  snoozedUntil: sn.snoozedUntil,
+                  updatedAt: Math.max(updated.updatedAt, sn.timestamp),
+                };
+              }
+              return updated;
+            });
+            return changed ? next : prev;
+          });
+        }
+      } catch {
+        // Ignore transient bridge errors
+      }
+      return;
+    }
+
     try {
       const res = await pullServerEvents();
       if (res.ok && res.events && res.events.length > 0) {
@@ -173,11 +274,22 @@ export default function App() {
 
   useEffect(() => {
     reconcileServerEvents();
+    let unsubNativeEv: (() => void) | null = null;
+    if (isCapacitorNative()) {
+      subscribeNativeAlarmEvents(() => {
+        reconcileServerEvents();
+      }).then((unsub) => {
+        unsubNativeEv = unsub;
+      });
+    }
     const onVis = () => {
       if (document.visibilityState === 'visible') reconcileServerEvents();
     };
     document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
+    return () => {
+      if (unsubNativeEv) unsubNativeEv();
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [reconcileServerEvents]);
 
   // Sync dual-theme class & mobile status bar theme-color
@@ -358,14 +470,24 @@ export default function App() {
             const body = ev.note ? `${ev.message} | ${ev.note}` : ev.message;
 
             if (s.notificationsEnabled || s.soundEnabled || s.vibrationEnabled) {
-              await fireNativeAlarmNotification({
+              const fireRes = await fireNativeAlarmNotification({
+                alarmId: ev.alarmId,
                 title,
                 body,
+                exchangeName: ev.exchangeName,
+                displaySymbol: ev.displaySymbol,
+                note: ev.note,
                 tag: `alarm-${ev.alarmId}`,
                 soundId: alarmObj?.sound ?? s.soundId,
                 vibrate: s.vibrationEnabled,
                 playAlarmSound: s.soundEnabled,
+                openFullScreen: true,
               });
+              if (fireRes.pluginError) {
+                showToast('خطای ماژول هشدار اندروید', fireRes.pluginError);
+              } else if (fireRes.postError) {
+                showToast('هشدار اعلان اندروید', fireRes.postError);
+              }
             }
 
             const deliveries: Array<Promise<unknown>> = [];

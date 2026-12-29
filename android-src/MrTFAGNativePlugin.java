@@ -1,9 +1,6 @@
 package com.mrtfag.alerts;
 
 import android.Manifest;
-import android.app.Notification;
-import android.app.NotificationChannel;
-import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.ContentResolver;
@@ -14,31 +11,24 @@ import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
-import android.content.res.AssetFileDescriptor;
-import android.graphics.BitmapFactory;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
-import android.media.AudioFormat;
 import android.media.AudioManager;
-import android.media.AudioTrack;
-import android.media.MediaPlayer;
-import android.media.Ringtone;
-import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
-import android.os.VibratorManager;
 import android.provider.MediaStore;
 import android.provider.Settings;
-import androidx.core.app.NotificationCompat;
 import androidx.core.content.ContextCompat;
 import androidx.core.content.FileProvider;
 import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
+import com.getcapacitor.annotation.PermissionCallback;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
@@ -49,13 +39,7 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicBoolean;
-import com.getcapacitor.PermissionState;
-import com.getcapacitor.Plugin;
-import com.getcapacitor.PluginCall;
-import com.getcapacitor.PluginMethod;
-import com.getcapacitor.annotation.CapacitorPlugin;
-import com.getcapacitor.annotation.Permission;
-import com.getcapacitor.annotation.PermissionCallback;
+import org.json.JSONArray;
 
 @CapacitorPlugin(
     name = "MrTFAGNative",
@@ -64,19 +48,14 @@ import com.getcapacitor.annotation.PermissionCallback;
     }
 )
 public class MrTFAGNativePlugin extends Plugin {
-    private static final String ALARM_CHANNEL_ID = "mrtfag_alerts_alarm_v5";
     private static volatile MrTFAGNativePlugin activeInstance;
-
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private MediaPlayer activeMediaPlayer;
-    private Ringtone activeRingtone;
-    private AudioFocusRequest activeFocusRequest;
 
     @Override
     public void load() {
         super.load();
         activeInstance = this;
-        ensureAlarmChannel();
+        MrTFAGAlarmStore.ensureAllAlarmChannels(getContext());
     }
 
     @Override
@@ -84,7 +63,6 @@ public class MrTFAGNativePlugin extends Plugin {
         if (activeInstance == this) {
             activeInstance = null;
         }
-        releaseMediaPlayer();
         super.handleOnDestroy();
     }
 
@@ -106,21 +84,83 @@ public class MrTFAGNativePlugin extends Plugin {
         }
     }
 
+    public static void dispatchNativeAlarmEvent() {
+        MrTFAGNativePlugin inst = activeInstance;
+        if (inst == null) return;
+        try {
+            JSObject payload = new JSObject();
+            payload.put("timestamp", System.currentTimeMillis());
+            inst.notifyListeners("nativeAlarmEvent", payload);
+        } catch (Exception ignored) {
+        }
+    }
+
+    @PluginMethod
+    public void syncMonitorConfig(PluginCall call) {
+        String configJson = call.getString("configJson", "");
+        boolean shouldRun = call.getBoolean("shouldRun", false);
+        int intervalSec = call.getInt("intervalSec", 15);
+        int activeCount = call.getInt("activeCount", 0);
+
+        Context ctx = getContext();
+        if (configJson != null && !configJson.isEmpty()) {
+            MrTFAGAlarmStore.saveMonitorConfig(ctx, configJson);
+        }
+
+        boolean serviceStarted = false;
+        String startError = null;
+        try {
+            Intent intent = new Intent(ctx, MrTFAGForegroundService.class);
+            if (shouldRun && activeCount > 0) {
+                intent.putExtra(MrTFAGForegroundService.EXTRA_INTERVAL_SEC, intervalSec);
+                intent.putExtra(MrTFAGForegroundService.EXTRA_ACTIVE_COUNT, activeCount);
+                ContextCompat.startForegroundService(ctx, intent);
+                serviceStarted = true;
+            } else {
+                ctx.stopService(intent);
+            }
+        } catch (Exception e) {
+            startError = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+        }
+
+        JSObject ret = new JSObject();
+        ret.put("ok", startError == null);
+        ret.put("running", serviceStarted);
+        if (startError != null) {
+            ret.put("error", startError);
+        }
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void pullNativeEvents(PluginCall call) {
+        JSONArray events = MrTFAGAlarmStore.pullPendingEvents(getContext());
+        JSObject ret = new JSObject();
+        ret.put("ok", true);
+        ret.put("eventsJson", events.toString());
+        call.resolve(ret);
+    }
+
     @PluginMethod
     public void startMonitorService(PluginCall call) {
         int intervalSec = call.getInt("intervalSec", 15);
         int activeCount = call.getInt("activeCount", 1);
 
         Context ctx = getContext();
-        Intent intent = new Intent(ctx, MrTFAGForegroundService.class);
-        intent.putExtra(MrTFAGForegroundService.EXTRA_INTERVAL_SEC, intervalSec);
-        intent.putExtra(MrTFAGForegroundService.EXTRA_ACTIVE_COUNT, activeCount);
-
-        ContextCompat.startForegroundService(ctx, intent);
-
-        JSObject ret = new JSObject();
-        ret.put("running", true);
-        call.resolve(ret);
+        try {
+            Intent intent = new Intent(ctx, MrTFAGForegroundService.class);
+            intent.putExtra(MrTFAGForegroundService.EXTRA_INTERVAL_SEC, intervalSec);
+            intent.putExtra(MrTFAGForegroundService.EXTRA_ACTIVE_COUNT, activeCount);
+            ContextCompat.startForegroundService(ctx, intent);
+            JSObject ret = new JSObject();
+            ret.put("running", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            JSObject ret = new JSObject();
+            ret.put("running", false);
+            ret.put("error", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName());
+            call.resolve(ret);
+        }
     }
 
     @PluginMethod
@@ -136,26 +176,44 @@ public class MrTFAGNativePlugin extends Plugin {
 
     @PluginMethod
     public void fireAlarmNotification(PluginCall call) {
+        String alarmId = call.getString("alarmId", "");
         String title = call.getString("title", "MrTFAG Alerts");
         String body = call.getString("body", "هشدار قیمت فعال شد");
+        String exchangeName = call.getString("exchangeName", "");
+        String displaySymbol = call.getString("displaySymbol", "");
+        String note = call.getString("note", "");
         String tag = call.getString("tag", "mrtfag-alarm");
         String soundId = call.getString("soundId", "chime");
         boolean vibrate = call.getBoolean("vibrate", true);
         boolean playAlarmSound = call.getBoolean("playAlarmSound", true);
+        boolean openFullScreen = call.getBoolean("openFullScreen", true);
 
-        String postError = postLockScreenNotification(title, body, tag);
-
-        if (playAlarmSound) {
-            playNativeAlarmTone(soundId, false);
-        }
-        if (vibrate) {
-            triggerNativeVibration();
-        }
+        Context ctx = getContext();
+        String postError = MrTFAGAlarmStore.postAlarmNotificationAndRing(
+            ctx,
+            alarmId,
+            title,
+            body,
+            exchangeName,
+            displaySymbol,
+            note,
+            tag,
+            soundId,
+            vibrate,
+            playAlarmSound,
+            openFullScreen,
+            false
+        );
 
         JSObject ret = new JSObject();
-        ret.put("ok", true);
+        ret.put("ok", postError == null);
         ret.put("posted", postError == null);
-        ret.put("notificationGranted", hasNotificationPermission());
+        ret.put("notificationGranted", MrTFAGAlarmStore.hasNotificationPermission(ctx));
+        ret.put("fullScreenIntentAllowed", MrTFAGAlarmStore.canUseFullScreenIntent(ctx));
+        ret.put("audioMethod", MrTFAGAlarmPlayer.getLastMethod());
+        if (!MrTFAGAlarmPlayer.getLastError().isEmpty()) {
+            ret.put("audioError", MrTFAGAlarmPlayer.getLastError());
+        }
         if (postError != null) {
             ret.put("postError", postError);
         }
@@ -166,63 +224,73 @@ public class MrTFAGNativePlugin extends Plugin {
     public void testAlarmSound(PluginCall call) {
         String soundId = call.getString("soundId", "chime");
         boolean vibrate = call.getBoolean("vibrate", true);
-        String postError = postLockScreenNotification(
-            "تست آلارم MrTFAG Alerts",
-            "صدای زنگ، لرزش و نمایش اعلان روی صفحه قفل آماده است.",
-            "mrtfag-sound-test"
-        );
-        playNativeAlarmTone(soundId, true);
-        if (vibrate) {
-            triggerNativeVibration();
-        }
+        boolean openFullScreen = call.getBoolean("openFullScreen", false);
 
         Context ctx = getContext();
+        String postError = MrTFAGAlarmStore.postAlarmNotificationAndRing(
+            ctx,
+            "",
+            "تست آلارم MrTFAG Alerts",
+            "صدای زنگ، لرزش و نمایش اعلان روی صفحه قفل آزمایش شد.",
+            "MrTFAG Test",
+            "BTC/USDT",
+            "اگر این پنجره را می‌بینید و صدا می‌شنوید، آلارم آماده است.",
+            "mrtfag-sound-test",
+            soundId,
+            vibrate,
+            true,
+            openFullScreen,
+            true
+        );
+
         AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
         int musicVol = 0;
         int alarmVol = 0;
+        int ringVol = 0;
         if (am != null) {
             try {
                 musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
                 alarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
+                ringVol = am.getStreamVolume(AudioManager.STREAM_RING);
             } catch (Exception ignored) {
             }
         }
-        int channelImportance = 4;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (nm != null) {
-                NotificationChannel ch = nm.getNotificationChannel(ALARM_CHANNEL_ID);
-                if (ch != null) {
-                    channelImportance = ch.getImportance();
-                }
-            }
-        }
+        int channelImportance = MrTFAGAlarmStore.getChannelImportance(ctx, soundId, true);
 
-        JSObject ret = new JSObject();
-        ret.put("ok", true);
-        ret.put("posted", postError == null);
-        if (postError != null) {
-            ret.put("postError", postError);
-        }
-        ret.put("notificationGranted", hasNotificationPermission());
-        ret.put("channelImportance", channelImportance);
-        ret.put("musicVol", musicVol);
-        ret.put("alarmVol", alarmVol);
-        call.resolve(ret);
+        mainHandler.postDelayed(() -> {
+            JSObject ret = new JSObject();
+            ret.put("ok", true);
+            ret.put("posted", postError == null);
+            if (postError != null) {
+                ret.put("postError", postError);
+            }
+            ret.put("notificationGranted", MrTFAGAlarmStore.hasNotificationPermission(ctx));
+            ret.put("fullScreenIntentAllowed", MrTFAGAlarmStore.canUseFullScreenIntent(ctx));
+            ret.put("channelImportance", channelImportance);
+            ret.put("musicVol", musicVol);
+            ret.put("alarmVol", alarmVol);
+            ret.put("ringVol", ringVol);
+            ret.put("audioMethod", MrTFAGAlarmPlayer.getLastMethod());
+            if (!MrTFAGAlarmPlayer.getLastError().isEmpty()) {
+                ret.put("audioError", MrTFAGAlarmPlayer.getLastError());
+            }
+            call.resolve(ret);
+        }, 350);
     }
 
     @PluginMethod
     public void previewSound(PluginCall call) {
         String soundId = call.getString("soundId", "chime");
-        playNativeAlarmTone(soundId, true);
+        MrTFAGAlarmPlayer.playPreview(getContext(), soundId);
         JSObject ret = new JSObject();
         ret.put("ok", true);
+        ret.put("audioMethod", MrTFAGAlarmPlayer.getLastMethod());
         call.resolve(ret);
     }
 
     @PluginMethod
     public void stopAlarmSound(PluginCall call) {
-        mainHandler.post(this::releaseMediaPlayer);
+        MrTFAGAlarmPlayer.stop();
         JSObject ret = new JSObject();
         ret.put("ok", true);
         call.resolve(ret);
@@ -330,21 +398,23 @@ public class MrTFAGNativePlugin extends Plugin {
         boolean ignoringBattery = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
             || (pm != null && pm.isIgnoringBatteryOptimizations(ctx.getPackageName()));
 
-        boolean notifGranted = hasNotificationPermission();
-
         JSObject ret = new JSObject();
         ret.put("serviceRunning", MrTFAGForegroundService.isRunning());
         ret.put("ignoringBatteryOptimizations", ignoringBattery);
-        ret.put("notificationPermissionGranted", notifGranted);
+        ret.put("notificationPermissionGranted", MrTFAGAlarmStore.hasNotificationPermission(ctx));
+        ret.put("fullScreenIntentAllowed", MrTFAGAlarmStore.canUseFullScreenIntent(ctx));
+        ret.put("lastNativeCycleAt", MrTFAGAlarmStore.getLastCycleAt(ctx));
+        ret.put("lastNativeError", MrTFAGAlarmStore.getLastNativeError(ctx));
         ret.put("androidSdk", Build.VERSION.SDK_INT);
         call.resolve(ret);
     }
 
     @PluginMethod
     public void requestNotificationPermission(PluginCall call) {
-        if (Build.VERSION.SDK_INT < 33 || hasNotificationPermission()) {
+        Context ctx = getContext();
+        if (Build.VERSION.SDK_INT < 33 || MrTFAGAlarmStore.hasNotificationPermission(ctx)) {
             JSObject ret = new JSObject();
-            ret.put("granted", hasNotificationPermission());
+            ret.put("granted", MrTFAGAlarmStore.hasNotificationPermission(ctx));
             call.resolve(ret);
             return;
         }
@@ -353,7 +423,7 @@ public class MrTFAGNativePlugin extends Plugin {
 
     @PermissionCallback
     public void notificationsPermCallback(PluginCall call) {
-        boolean granted = hasNotificationPermission();
+        boolean granted = MrTFAGAlarmStore.hasNotificationPermission(getContext());
         JSObject ret = new JSObject();
         ret.put("granted", granted);
         ret.put("needsSettings", !granted);
@@ -377,6 +447,35 @@ public class MrTFAGNativePlugin extends Plugin {
             ctx.startActivity(intent);
             opened = true;
         } catch (Exception ignored) {
+        }
+        JSObject ret = new JSObject();
+        ret.put("opened", opened);
+        call.resolve(ret);
+    }
+
+    @PluginMethod
+    public void openFullScreenIntentSettings(PluginCall call) {
+        Context ctx = getContext();
+        boolean opened = false;
+        try {
+            if (Build.VERSION.SDK_INT >= 34) {
+                Intent intent = new Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT);
+                intent.setData(Uri.parse("package:" + ctx.getPackageName()));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(intent);
+                opened = true;
+            }
+        } catch (Exception ignored) {
+        }
+        if (!opened) {
+            try {
+                Intent fallback = new Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS);
+                fallback.putExtra(Settings.EXTRA_APP_PACKAGE, ctx.getPackageName());
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(fallback);
+                opened = true;
+            } catch (Exception ignored) {
+            }
         }
         JSObject ret = new JSObject();
         ret.put("opened", opened);
@@ -764,299 +863,6 @@ public class MrTFAGNativePlugin extends Plugin {
             ret.put("ok", false);
             ret.put("error", "خطا در اجرای نصب‌کننده اندروید: " + e.getMessage());
             call.resolve(ret);
-        }
-    }
-
-    private boolean hasNotificationPermission() {
-        Context ctx = getContext();
-        if (Build.VERSION.SDK_INT >= 33) {
-            return ContextCompat.checkSelfPermission(ctx, Manifest.permission.POST_NOTIFICATIONS)
-                == PackageManager.PERMISSION_GRANTED;
-        }
-        NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && nm != null) {
-            return nm.areNotificationsEnabled();
-        }
-        return true;
-    }
-
-    private Uri resolveRawSoundUri(Context ctx, String soundId) {
-        int rawId = resolveRawSoundRes(soundId);
-        return Uri.parse(ContentResolver.SCHEME_ANDROID_RESOURCE + "://" + ctx.getPackageName() + "/" + rawId);
-    }
-
-    private void ensureAlarmChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return;
-        Context ctx = getContext();
-        NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager == null) return;
-
-        NotificationChannel channel = new NotificationChannel(
-            ALARM_CHANNEL_ID,
-            "آلارم‌های فوری قیمت MrTFAG Alerts",
-            NotificationManager.IMPORTANCE_HIGH
-        );
-        channel.setDescription("نمایش پنجره هشدار قیمتی در نوار اعلان و صفحه قفل گوشی");
-        channel.enableVibration(true);
-        channel.enableLights(true);
-        channel.setShowBadge(true);
-        channel.setVibrationPattern(new long[]{0, 300, 150, 300, 150, 450});
-        channel.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-        channel.setBypassDnd(true);
-        // Sound is played directly and loudly by playNativeAlarmTone so OEM notification channel muting never silences alarms
-        channel.setSound(null, null);
-        manager.createNotificationChannel(channel);
-    }
-
-    private String postLockScreenNotification(String title, String body, String tag) {
-        try {
-            ensureAlarmChannel();
-            Context ctx = getContext();
-            if (!hasNotificationPermission()) {
-                return "مجوز اعلان گوشی خاموش است.";
-            }
-            Intent openIntent = new Intent(ctx, MainActivity.class);
-            openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-            int piFlags = PendingIntent.FLAG_UPDATE_CURRENT;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                piFlags |= PendingIntent.FLAG_IMMUTABLE;
-            }
-            PendingIntent pendingIntent = PendingIntent.getActivity(ctx, 1, openIntent, piFlags);
-
-            NotificationCompat.Builder builder = new NotificationCompat.Builder(ctx, ALARM_CHANNEL_ID)
-                .setContentTitle(title)
-                .setContentText(body)
-                .setTicker(title)
-                .setStyle(new NotificationCompat.BigTextStyle().bigText(body))
-                .setSmallIcon(R.drawable.ic_stat_mrtfag)
-                .setLargeIcon(BitmapFactory.decodeResource(ctx.getResources(), R.mipmap.ic_launcher))
-                .setCategory(NotificationCompat.CATEGORY_ALARM)
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-                .setDefaults(NotificationCompat.DEFAULT_LIGHTS | NotificationCompat.DEFAULT_VIBRATE)
-                .setVibrate(new long[]{0, 300, 150, 300, 150, 450})
-                .setAutoCancel(true)
-                .setContentIntent(pendingIntent);
-
-            NotificationManager manager = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
-            if (manager == null) {
-                return "سرویس اعلان اندروید در دسترس نیست.";
-            }
-            int id = (tag != null ? Math.abs(tag.hashCode()) : 2001) % 50000 + 2000;
-            manager.notify(id, builder.build());
-            return null;
-        } catch (Exception e) {
-            return e.getMessage() != null ? e.getMessage() : "خطا در ارسال اعلان";
-        }
-    }
-
-    private int resolveRawSoundRes(String soundId) {
-        if ("digital".equals(soundId)) return R.raw.alarm_digital;
-        if ("ascending".equals(soundId)) return R.raw.alarm_ascending;
-        if ("pulse".equals(soundId)) return R.raw.alarm_pulse;
-        return R.raw.alarm_chime;
-    }
-
-    private int pickBestAudioUsage(AudioManager am, boolean isPreview) {
-        if (am == null) return isPreview ? AudioAttributes.USAGE_MEDIA : AudioAttributes.USAGE_ALARM;
-        try {
-            int alarmVol = am.getStreamVolume(AudioManager.STREAM_ALARM);
-            int alarmMax = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_ALARM));
-            int musicVol = am.getStreamVolume(AudioManager.STREAM_MUSIC);
-            int musicMax = Math.max(1, am.getStreamMaxVolume(AudioManager.STREAM_MUSIC));
-            int ringVol = am.getStreamVolume(AudioManager.STREAM_RING);
-
-            float alarmRatio = (float) alarmVol / alarmMax;
-            float musicRatio = (float) musicVol / musicMax;
-
-            if (isPreview) {
-                if (musicVol > 0) return AudioAttributes.USAGE_MEDIA;
-                if (alarmVol > 0) return AudioAttributes.USAGE_ALARM;
-                if (ringVol > 0) return AudioAttributes.USAGE_NOTIFICATION_RINGTONE;
-                return AudioAttributes.USAGE_MEDIA;
-            }
-
-            if (alarmVol > 0 && alarmRatio >= Math.max(0.25f, musicRatio)) {
-                return AudioAttributes.USAGE_ALARM;
-            }
-            if (musicVol > 0) return AudioAttributes.USAGE_MEDIA;
-            if (alarmVol > 0) return AudioAttributes.USAGE_ALARM;
-            if (ringVol > 0) return AudioAttributes.USAGE_NOTIFICATION_RINGTONE;
-        } catch (Exception ignored) {
-        }
-        return isPreview ? AudioAttributes.USAGE_MEDIA : AudioAttributes.USAGE_ALARM;
-    }
-
-    private synchronized void releaseMediaPlayer() {
-        try {
-            if (activeMediaPlayer != null) {
-                if (activeMediaPlayer.isPlaying()) {
-                    activeMediaPlayer.stop();
-                }
-                activeMediaPlayer.release();
-                activeMediaPlayer = null;
-            }
-        } catch (Exception ignored) {
-            activeMediaPlayer = null;
-        }
-        try {
-            if (activeRingtone != null) {
-                if (activeRingtone.isPlaying()) {
-                    activeRingtone.stop();
-                }
-                activeRingtone = null;
-            }
-        } catch (Exception ignored) {
-            activeRingtone = null;
-        }
-        try {
-            AudioManager am = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
-            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activeFocusRequest != null) {
-                am.abandonAudioFocusRequest(activeFocusRequest);
-                activeFocusRequest = null;
-            }
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void playNativeAlarmTone(String soundId, boolean isPreview) {
-        mainHandler.post(() -> {
-            releaseMediaPlayer();
-            Context ctx = getContext();
-            AudioManager am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
-            int usage = pickBestAudioUsage(am, isPreview);
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(usage)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                .build();
-
-            if (am != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                try {
-                    activeFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
-                        .setAudioAttributes(attrs)
-                        .build();
-                    am.requestAudioFocus(activeFocusRequest);
-                } catch (Exception ignored) {
-                }
-            }
-
-            int rawId = resolveRawSoundRes(soundId);
-            Uri soundUri = resolveRawSoundUri(ctx, soundId);
-            AssetFileDescriptor afd = null;
-            try {
-                afd = ctx.getResources().openRawResourceFd(rawId);
-                if (afd != null) {
-                    MediaPlayer mp = new MediaPlayer();
-                    mp.setAudioAttributes(attrs);
-                    mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
-                    mp.setLooping(false);
-                    mp.setVolume(1.0f, 1.0f);
-                    mp.setOnCompletionListener(player -> releaseMediaPlayer());
-                    mp.setOnErrorListener((player, what, extra) -> {
-                        releaseMediaPlayer();
-                        playRingtoneOrFallback(ctx, soundUri, attrs);
-                        return true;
-                    });
-                    mp.prepare();
-                    mp.start();
-                    activeMediaPlayer = mp;
-                    mainHandler.postDelayed(this::releaseMediaPlayer, 4500);
-                    return;
-                }
-            } catch (Exception ignored) {
-                releaseMediaPlayer();
-            } finally {
-                if (afd != null) {
-                    try {
-                        afd.close();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-
-            playRingtoneOrFallback(ctx, soundUri, attrs);
-        });
-    }
-
-    private void playRingtoneOrFallback(Context ctx, Uri soundUri, AudioAttributes attrs) {
-        try {
-            Ringtone rt = RingtoneManager.getRingtone(ctx, soundUri);
-            if (rt != null) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-                    rt.setAudioAttributes(attrs);
-                }
-                rt.play();
-                activeRingtone = rt;
-                mainHandler.postDelayed(this::releaseMediaPlayer, 4000);
-                return;
-            }
-        } catch (Exception ignored) {
-        }
-        playFallbackAudioTrack(attrs);
-    }
-
-    private void playFallbackAudioTrack(AudioAttributes attrs) {
-        new Thread(() -> {
-            AudioTrack track = null;
-            try {
-                int sampleRate = 22050;
-                int totalSamples = (int) (sampleRate * 1.1);
-                short[] pcm = new short[totalSamples];
-                for (int i = 0; i < totalSamples; i++) {
-                    double t = (double) i / sampleRate;
-                    double freq = t < 0.35 ? 880.0 : (t < 0.70 ? 1174.66 : 1567.98);
-                    double env = 0.85;
-                    pcm[i] = (short) (Math.sin(2.0 * Math.PI * freq * t) * env * 30000);
-                }
-                AudioFormat format = new AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .build();
-                int bufBytes = pcm.length * 2;
-                track = new AudioTrack(
-                    attrs,
-                    format,
-                    bufBytes,
-                    AudioTrack.MODE_STATIC,
-                    AudioManager.AUDIO_SESSION_ID_GENERATE
-                );
-                track.write(pcm, 0, pcm.length);
-                track.play();
-                Thread.sleep(1250);
-            } catch (Exception ignored) {
-            } finally {
-                if (track != null) {
-                    try {
-                        track.stop();
-                        track.release();
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }).start();
-    }
-
-    private void triggerNativeVibration() {
-        try {
-            long[] pattern = new long[]{0, 300, 150, 300, 150, 450};
-            Context ctx = getContext();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                VibratorManager vm = (VibratorManager) ctx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
-                if (vm != null) {
-                    vm.getDefaultVibrator().vibrate(VibrationEffect.createWaveform(pattern, -1));
-                }
-            } else {
-                Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
-                if (v != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                        v.vibrate(VibrationEffect.createWaveform(pattern, -1));
-                    } else {
-                        v.vibrate(pattern, -1);
-                    }
-                }
-            }
-        } catch (Exception ignored) {
         }
     }
 }
